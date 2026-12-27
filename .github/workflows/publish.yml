@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   publish:
-    name: Publish via npm Trusted Publishing (OIDC)
+    name: Publish to npm
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -53,4 +53,6 @@ jobs:
 
       - name: Publish
         if: steps.check.outputs.skip != 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --provenance --access public

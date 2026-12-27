@@ -16,7 +16,7 @@
 
 ## 安装
 
-已发布到 npm：[`dsh-wecom-addons`](https://www.npmjs.com/package/dsh-wecom-addons)（当前 `1.0.1`；npm 的 `0.0.0-stage` 是首次发布时的占位版本，忽略即可）。需要 Node.js ≥ 22 和 DSH。
+已发布到 npm：[`dsh-wecom-addons`](https://www.npmjs.com/package/dsh-wecom-addons)（当前 `1.0.2`；npm 的 `0.0.0-stage` 是首次发布时的占位版本，忽略即可）。需要 Node.js ≥ 22 和 DSH。
 
 1. 安装插件（任选一种）：
    - **npm（推荐）**：
