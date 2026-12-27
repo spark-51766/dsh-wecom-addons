@@ -35,6 +35,8 @@ function fakeClient() {
     },
   };
 }
+/** 收口帧末尾会附本会话定位码，比较正文时先剥掉。 */
+const stripPointer = (s) => String(s ?? '').replace(/\n\n> 引用（回复）这条消息，之后直接发消息即可继续这个会话（定位码 [\w-]+）。$/, '');
 
 (async () => {
   // 1) whole 正常流
@@ -47,10 +49,11 @@ function fakeClient() {
     await sup.progress('正文第一段');
     const last = c.calls[c.calls.length - 1];
     ok('进度帧是 <think>状态</think>+正文', !!last && last.content === '<think>正在使用read…</think>\n正文第一段', last && last.content);
+    ok('进度帧不带定位码', !!last && !last.content.includes('定位码'));
     ok('台账随正文刷新', readLedger().cards['stream_1'].body === '正文第一段');
     await sup.finishStream('正文第一段');
     const fin = c.calls[c.calls.length - 1];
-    ok('终态 finish:true 只留正文', fin.finish === true && fin.content === '正文第一段' && !fin.content.includes('<think>'), fin.content);
+    ok('终态 finish:true 正文+定位码（无 think 标签）', fin.finish === true && stripPointer(fin.content) === '正文第一段' && fin.content.includes('定位码 sid1') && !fin.content.includes('<think>'), fin.content);
     ok('终态后台账清空', !readLedger().cards['stream_1']);
   }
 
@@ -134,7 +137,9 @@ function fakeClient() {
     await supL.finishStream(big);
     const lastFin = c8.calls.filter((x) => x.finish).pop();
     ok('续页终态 finish:true 只留剩余正文', lastFin.id === 'stream_page_1' && lastFin.content.length > 0 && !lastFin.content.includes('<think>'));
-    ok('两页正文拼起来=全文（不丢不重）', fins[0].content + lastFin.content === big, `${fins[0].content.length}+${lastFin.content.length} vs ${big.length}`);
+    ok('两页终态都带定位码', /定位码 s/.test(fins[0].content) && /定位码 s/.test(lastFin.content));
+    ok('两页正文拼起来=全文（剥掉定位码后，不丢不重）', stripPointer(fins[0].content) + stripPointer(lastFin.content) === big, `${fins[0].content.length}+${lastFin.content.length} vs ${big.length}`);
+    ok('分页收口帧都不超过单帧上限', [fins[0].content, lastFin.content].every((x) => Buffer.byteLength(x, 'utf8') <= 19000));
     ok('全部收口后台账为空', Object.keys(readLedger().cards).length === 0, JSON.stringify(readLedger().cards));
   }
 

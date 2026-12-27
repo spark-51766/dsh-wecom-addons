@@ -163,9 +163,11 @@ const addons = createAddons(api);
     await new Promise(r => setTimeout(r, 120));
     const closed2 = frames2().filter(s => s.finish === true).pop();
     assert(closed2, 'S2 应在同一 streamId 上 finish');
-    assert.equal(closed2.content, ans2, '完成只留最终正文（无 <think>、无 —— 已完成、无工具流）');
+    const closedBody2 = closed2.content.replace(/\n\n> 引用（回复）这条消息，之后直接发消息即可继续这个会话（定位码 [\w-]+）。$/, '');
+    assert.equal(closedBody2, ans2, '完成只留最终正文 + 尾部定位码（无 <think>、无 —— 已完成、无工具流）');
+    assert(/定位码 [\w-]+/.test(closed2.content), '完成帧带上本会话定位码，引用可直接回到本会话');
     assert(!frames2().some(s => /工具流|🔧|✅ pwsh|❌ pwsh/.test(String(s.content))), '全程不出现工具流明细');
-    assert(!frames2().some(s => /📌|\/use /.test(String(s.content))), 'whole 不挂会话标签与 /use 指针');
+    assert(!frames2().some(s => /📌|\/use /.test(String(s.content))), 'whole 不挂会话标签与 /use 指针（只在收口帧带定位码）');
   }
   // 7) menu 命令可配置子集/顺序（参照 dsh-im 指令面板）：空=全部；非空=按序子集；去重/忽略未知。
   //    菜单条目数随命令增加（2026-11-19 为 22 项，含 /use 与 /mode）；用全量长度做基准，避免每次加命令都改测试。

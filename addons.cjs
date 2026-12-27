@@ -3424,17 +3424,31 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
   // 不列工具流明细、不显示思考正文、不挂会话标签与 /use 指针。超长仍按字节分页接续。
   const wholeState = { lastText: '', committed: 0, lastSent: '' };
   // kind: 'live' = 带 <think> 状态行；'done' = 只留正文（收口页/终态，与 dsh-im finish 一致）。
+  // 收口页尾部带上本会话定位码：企微引用只回传正文、不带消息 id，
+  // 不写定位码时，引用最终答复会沿用上一次遗留的选择，落到别的会话。
+  // 只在 done 收口页写；执行中的进度帧仍保持 `<think>状态</think>\n正文` 的干净样式。
+  const wholeQuoteLine = () => {
+    if (!sessionId) return '';
+    const token = sessionToken(sessionId);
+    return token ? `> 引用（回复）这条消息，之后直接发消息即可继续这个会话（定位码 ${token}）。` : '';
+  };
   const wholeCompose = (body, kind = 'live') => {
     if (!wholeMode) return body;
     const answer = String(body == null ? '' : body);
-    if (kind === 'done') return answer;
+    if (kind === 'done') {
+      const quote = wholeQuoteLine();
+      if (!quote) return answer;
+      return answer ? `${answer}\n\n${quote}` : quote;
+    }
     const status = String(wholeStatus() || '').trim().replace(/<\/?think>/gi, '');
     if (!status) return answer;
     // 与 dsh-im 的 streamContent 完全一致：有正文时闭合标签，没正文时只留 `<think>状态`。
     return answer ? `<think>${status}</think>\n${answer}` : `<think>${status}`;
   };
   const wholeBodyBudget = () => {
-    const deco = Buffer.byteLength(wholeCompose('', 'live'), 'utf8') + 64;
+    const liveDeco = Buffer.byteLength(wholeCompose('', 'live'), 'utf8');
+    const finalDeco = Buffer.byteLength(`\n\n${wholeQuoteLine()}`, 'utf8');
+    const deco = Math.max(liveDeco, finalDeco) + 64;
     return Math.max(1000, STREAM_PAGE_MAX_BYTES - deco);
   };
   const takePrefixByBytes = (chars, maxBytes) => {

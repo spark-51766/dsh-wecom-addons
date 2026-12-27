@@ -10,6 +10,7 @@ import { createAdminActionRegistry } from './admin-actions.js';
 import { createSessionDirectory } from './directory.js';
 import { byteLength, limitBytes, MAX_INBOUND_BYTES, MAX_REPLY_BYTES, extractSessionPointer } from './format.js';
 import { createReplayGuard, parseInbound } from './inbound.js';
+import { findQuotedSession } from './quote-history.js';
 import { approvalCard, approvalMemo, approvalSettledCards, closureOutcome, describeAnswers, questionBodyNotice, questionCard, questionCardKind, questionMemo, questionSettledCards, } from './notices.js';
 import { createCardMemory } from './card-memory.js';
 import { parseCardEvent, questionKey } from './cards.js';
@@ -326,7 +327,19 @@ export function createBridge(deps) {
     async function applyQuotedSession(message, round) {
         if (!message.quotedText)
             return;
-        const hint = extractSessionPointer(message.quotedText);
+        let hint = extractSessionPointer(message.quotedText);
+        let matchedBy = hint ? 'pointer' : undefined;
+        if (!hint) {
+            // Newer replies carry a locator, but older or truncated messages may not.
+            // WeCom only echoes quoted text (no message id), so fall back to matching
+            // it against recent assistant answers / outbound notices in the journal.
+            try {
+                hint = await findQuotedSession(message.quotedText);
+                if (hint)
+                    matchedBy = 'text';
+            }
+            catch { /* lookup failure must not block the message */ }
+        }
         if (!hint)
             return;
         if (message.chatType !== 'single' || !policy.isAdmin(message.user)) {
@@ -347,7 +360,7 @@ export function createBridge(deps) {
         selection.set(message.chat, message.user, resolved.session.sessionId);
         journal.write({
             event: 'wecom.quote', roundId: round.id, chatId: message.chat, userId: message.user,
-            hint, sessionId: resolved.session.sessionId,
+            hint, sessionId: resolved.session.sessionId, ...(matchedBy ? { matchedBy } : {}),
         });
     }
     /**

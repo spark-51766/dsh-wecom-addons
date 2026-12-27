@@ -1,6 +1,6 @@
 {
   "name": "dsh-wecom-addons",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "type": "module",
   "description": "企业微信 bot 增强插件 for DSH：扫码接入换机即用、隐式状态单卡流式正文、长回复分片、/push 文件队列、图片聚合、/task 任务。",
   "license": "MIT",
@@ -77,7 +77,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node tools/test-orphan-card.cjs && node tools/test-qr-flow.mjs && node tools/test-dsh04-compat.mjs && node tools/test-portability.cjs && node smoke.cjs",
+    "test": "node tools/test-orphan-card.cjs && node tools/test-quote-locate.cjs && node tools/test-qr-flow.mjs && node tools/test-dsh04-compat.mjs && node tools/test-portability.cjs && node smoke.cjs",
     "check": "node --check index.js && node --check client.js && node --check qr-auth.js && node --check qr-onboarding.js && node --check addons.cjs && node --check commands.cjs",
     "pack:self": "node tools/pack.cjs"
   },
