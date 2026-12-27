@@ -1,0 +1,8 @@
+- insert:
+    - id: wecom-addons
+      name: 'dsh-wecom-addons'
+      # 注意：本 bundle 的可配置开关（17 个布尔 + 1 个数字）全部由 index.js 的
+      # `export const Config` schema 投影到设置页；这里的 config 段保持为空，避免
+      # 与扁平 Config schema 冲突。开关默认值 / 描述见 index.js 的 SWITCH_DESC 与
+      # buildConfig()。浏览器半边（设置表单 UI）见 client.js。
+      config: {}

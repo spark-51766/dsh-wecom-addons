@@ -1,0 +1,88 @@
+{
+  "name": "dsh-wecom-addons",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "企业微信 bot 增强插件 for DSH：扫码接入换机即用、隐式状态单卡流式正文、长回复分片、/push 文件队列、图片聚合、/task 任务。",
+  "license": "MIT",
+  "icon": "./icon.svg",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "addons.cjs",
+    "commands.cjs",
+    "qr-auth.js",
+    "qr-onboarding.js",
+    "addons.config.json",
+    "host",
+    "tools",
+    "shared",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "assets",
+    "docs/DETAIL.md",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "homepage": "https://github.com/spark-51766/dsh-wecom-addons#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/spark-51766/dsh-wecom-addons.git"
+  },
+  "bugs": {
+    "url": "https://github.com/spark-51766/dsh-wecom-addons/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "plugin",
+    "wecom",
+    "wechat-work",
+    "bot",
+    "im",
+    "企业微信"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-primitives",
+        "slots",
+        "locale",
+        "configForms"
+      ]
+    },
+    "compatibility": {
+      "profiles": [
+        "desktop",
+        "web"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node tools/test-qr-flow.mjs && node tools/test-dsh04-compat.mjs && node smoke.cjs",
+    "check": "node --check index.js && node --check client.js && node --check qr-auth.js && node --check qr-onboarding.js && node --check addons.cjs && node --check commands.cjs"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0",
+    "@wecom/aibot-node-sdk": "1.0.7",
+    "qrcode": "^1.5.4"
+  }
+}

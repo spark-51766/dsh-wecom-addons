@@ -1,0 +1,29 @@
+# Third-party notices
+
+## dsh-wecom-bot
+
+`host/` contains a modified copy (fork) of the host-side code of
+[`dsh-wecom-bot`](https://github.com/lastorder/dsh-wecom-bot) version 1.2.3,
+licensed under the MIT License:
+
+```
+MIT License
+
+Copyright (c) 2026 lastorder
+```
+
+The original license text is reproduced in full in `LICENSE`.
+
+Modifications made by `dsh-wecom-addons`:
+
+- `host/bridge/index.js` carries 14 hook locations (`@wecom-addons-hook`)
+  that call into `addons.cjs` (long-reply splitting, streaming status card,
+  `/push` queue, image/file inbound, session management and other addons).
+- `host/` files that do not contain a hook marker are byte-for-byte copies of
+  the upstream `dist/host/` files.
+- Compatibility fixes for newer DSH versions are kept in `host/` (workspace
+  lookup, model/provider fallback, settings migration).
+
+`dsh-wecom-bot` is a separate project. This repository is an independent
+enhancement plugin and is not affiliated with or endorsed by the upstream
+author.

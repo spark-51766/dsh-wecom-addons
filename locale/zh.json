@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "企业微信 bot 增强",
+    "description": "企业微信 bot 接入 DSH：扫码绑定换机即用、隐式状态单卡流式正文、长回复自动分片、/push 文件推送队列、图片入站聚合、/task 任务。基于 dsh-wecom-bot 的自管宿主 fork，需保持官方 dsh-wecom-bot 插件禁用。",
+    "detail": "docs/DETAIL.md"
+  }
+}

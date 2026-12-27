@@ -1,0 +1,1153 @@
+import { randomUUID } from 'node:crypto';
+import { createCatalogService } from '../catalog.js';
+import { bindingKey, bindingKeyFor } from '../store.js';
+import { nullJournal } from '../journal.js';
+import { createObservationStore } from '../observation.js';
+import { createRoundTracker } from '../rounds.js';
+import { createStatusTracker } from '../status.js';
+import { parseCommand, runCommand, createSessionForAdmin, sessionsForWorkspace, switchSessionForAdmin } from './commands.js';
+import { createAdminActionRegistry } from './admin-actions.js';
+import { createSessionDirectory } from './directory.js';
+import { byteLength, limitBytes, MAX_INBOUND_BYTES, MAX_REPLY_BYTES, extractSessionPointer } from './format.js';
+import { createReplayGuard, parseInbound } from './inbound.js';
+import { approvalCard, approvalMemo, approvalSettledCards, closureOutcome, describeAnswers, questionBodyNotice, questionCard, questionCardKind, questionMemo, questionSettledCards, } from './notices.js';
+import { createCardMemory } from './card-memory.js';
+import { parseCardEvent, questionKey } from './cards.js';
+import { createInteractionRegistry } from './interactions.js';
+/* @wecom-addons-hook */
+import { createRequire as __wecomAddonsCreateRequire } from 'node:module';
+const __wecomAddonsRequire = __wecomAddonsCreateRequire(import.meta.url);
+import { adminSelectionHintText, adminSettledCards, adminUnassignedText, approvalNotice, approvalWaitingNotice, code, inline, interactionIgnoredText, interactionSubmittedText, newSessionText, promptFailedNotice, questionNotice, reviewNotice, routingChangedText, sessionErrorNotice, sessionLabel, sessionSwitchedText, title, turnCompleteNotice, typeAnswerPrompt, unauthorizedText, } from './notices.js';
+import { ackSummary, createOutbox } from './outbox.js';
+import { createAccessPolicy } from './policy.js';
+import { createSelectionStore } from './selection.js';
+export function createBridge(deps) {
+    const { ctx, client, router } = deps;
+    const log = deps.log ?? console;
+    const journal = deps.journal ?? nullJournal;
+    const observations = deps.observations ?? createObservationStore();
+    const rounds = deps.rounds ?? createRoundTracker({ journal });
+    const status = deps.status ?? createStatusTracker(journal);
+    const scrub = deps.scrub ?? ((text) => text);
+    const catalogs = deps.catalogs ?? createCatalogService({
+        list: async (signal) => (await ctx.sessionController.list({}, signal)).items,
+        registry: () => undefined,
+    });
+    // The bridge reads these on every message, so a settings edit is handed to
+    // the running bridge rather than replacing it (see `updateSettings`).
+    let settings = deps.settings;
+    const policyFor = () => createAccessPolicy(settings, {
+        memberOf: message => router.store.get(bindingKeyFor(message))?.groupId,
+    });
+    let policy = policyFor();
+    const directory = createSessionDirectory(catalogs, {
+        allow: entry => policy.adminWorkspaceAllowed(entry.group.path),
+    });
+    const selection = createSelectionStore();
+    const adminActions = createAdminActionRegistry();
+    const interactions = createInteractionRegistry();
+    const cards = deps.cards ?? createCardMemory();
+    const outbox = createOutbox({ client, journal, log, status, allow: async (notice) => {
+            if (!notice.sessionId)
+                return (notice.kind !== 'admin' && notice.kind !== 'admin-card') || policy.isAdmin(notice.chat);
+            const admin = policy.isAdmin(notice.chat);
+            if (notice.interactionNonce && !interactions.isPending(notice.interactionNonce))
+                return false;
+            // Approval recipients are scoped administrators only, never a bound member.
+            const scopedAdmin = admin && await directory.permitted(notice.sessionId);
+            if (notice.kind === 'approval' || notice.kind === 'approval-request')
+                return scopedAdmin;
+            return router.forSession(notice.sessionId).some(binding => binding.id === notice.chat) || scopedAdmin || __wecomAddons.isSubscriberChat(notice.chat, notice.sessionId);/* @wecom-addons-hook */
+        } });
+    const replay = createReplayGuard();
+/* @wecom-addons-hook */
+    for (const __k of Object.keys(__wecomAddonsRequire.cache)) { if (__k.includes('wecom-addons-plugin') && __k.endsWith('addons.cjs')) delete __wecomAddonsRequire.cache[__k]; }
+    const __wecomAddons = __wecomAddonsRequire('../../addons.cjs').createAddons({
+        ctx, client, router, journal, rounds, interactions, directory, selection,
+        MAX_REPLY_BYTES, title,
+        getGeneration: () => generation, isClosed: () => closed,
+        isStale: ticket => stale(ticket), getPolicy: () => policy,
+        notify: (chats, text, kind, sid) => notify(chats, text, kind, sid),
+        submitPrompt: (m, r, c) => submitPrompt(m, r, c),
+        applyQuotedSession: (m, r) => applyQuotedSession(m, r),
+        currentTarget: m => currentTarget(m),
+        replyBase: (m, r, t) => __wecomAddonsReplyBase(m, r, t),
+    });
+    const lifetime = new AbortController();
+    let closed = false;
+    let started = false;
+    let displaced = false;
+    let generation = 0;
+    const routingGenerations = new Map();
+    const stale = (ticket) => closed || ticket !== generation;
+    const parts = (message) => ({ chat: message.chat, user: message.user, chatType: message.chatType });
+    /** The Session a sender talks to right now, without creating anything. */
+    async function currentTarget(message) {
+        if (message.chatType === 'single' && policy.isAdmin(message.user)) {
+            const choice = selection.get(message.chat, message.user);
+            if (choice) {
+                if (await directory.permitted(choice))
+                    return { sessionId: choice, switched: true };
+                selection.clear(message.chat, message.user);
+            }
+        }
+        const key = bindingKeyFor(parts(message));
+        const binding = router.store.get(key);
+        const note = router.store.label(key);
+        return {
+            ...(binding?.sessionId ? { sessionId: binding.sessionId } : {}),
+            ...(binding ? { binding } : {}),
+            ...(binding ? { group: router.store.group(binding.groupId) } : {}),
+            ...(note ? { note } : {}),
+            switched: false,
+        };
+    }
+    /** The Session a prompt must go to; creates the binding's Session when needed. */
+    async function routeTarget(message) {
+        const switched = await currentTarget(message);
+        if (switched.switched && switched.sessionId) {
+            const sessionId = switched.sessionId;
+            return { ok: true, sessionId, valid: () => policy.isAdmin(message.user)
+                    && selection.get(message.chat, message.user) === sessionId };
+        }
+        if (!switched.binding)
+            return { ok: false, message: adminUnassignedText() };
+        const routed = await router.route(parts(message), switched.binding.groupId);
+        if (!routed.ok || !routed.sessionId) {
+            return { ok: false, message: routed.message ?? '无法为你创建专属会话，请稍后重试。' };
+        }
+        if (routed.created) {
+            journal.write({
+                event: 'session.created', chatId: message.chat, userId: message.user,
+                sessionId: routed.sessionId, binding: routed.binding ? bindingKey(routed.binding.kind, routed.binding.id) : undefined,
+            });
+        }
+        const binding = routed.binding;
+        return { ok: true, sessionId: routed.sessionId,
+            valid: () => Boolean(binding && router.store.get(bindingKey(binding.kind, binding.id)) === binding),
+        };
+    }
+    /**
+     * Conversations that may receive automatic messages about this Session:
+     * every binding pointing at it, plus the administrators whose Workspace
+     * scope covers it. `reason` only labels the {@link journal} warning emitted
+     * when nobody qualifies, which is the only trace of a skipped notice.
+     */
+    async function recipients(sessionId, reason) {
+        const chats = new Set();
+        for (const binding of router.forSession(sessionId))
+            chats.add(binding.id);
+        if (settings.adminUserIds.length && await directory.permitted(sessionId)
+                && __wecomAddons.allowAdminNotify(sessionId)) {
+            for (const admin of settings.adminUserIds)
+                chats.add(admin);
+        }/* @wecom-addons-hook */
+        for (const __subChat of __wecomAddons.subscriberChats(sessionId)) chats.add(__subChat);/* @wecom-addons-hook */
+        const unique = [...chats];
+        if (!unique.length) {
+            journal.write({
+                event: 'wecom.notify.skipped', level: 'warn', sessionId, reason,
+                detail: 'no binding points at this Session and no administrator scope covers its Workspace',
+            });
+        }
+        return unique;
+    }
+    function notify(chats, text, kind, sessionId, interactionNonce, card, memo) {
+        if (card && memo)
+            chats.forEach((_, index) => cards.remember(index ? `${card.task_id}_${index}` : card.task_id, memo));
+        chats.forEach((chat, index) => outbox.enqueue({
+            chat, text, kind, ...(sessionId ? { sessionId } : {}), ...(interactionNonce ? { interactionNonce } : {}),
+            // WeCom refuses a task_id it has seen (errcode 42014), so every chat the
+            // same request is announced to needs its own; the first keeps the plain one.
+            ...(card ? { card: index ? { ...card, task_id: `${card.task_id}_${index}` } : card } : {}),
+        }));
+    }
+/* @wecom-addons-hook */
+    async function __wecomAddonsReplyBase(message, round, text) {
+        if (closed)
+            return;
+        const content = limitBytes(text, MAX_REPLY_BYTES);
+        const streamId = `stream_${randomUUID()}`;
+        rounds.reply(round, content);
+        const startedAt = Date.now();
+        const meta = { roundId: round.id, chatId: message.chat, userId: message.user, reqId: message.reqId };
+        try {
+            const ack = await client.replyStream(message.frame, streamId, content, true);
+            journal.write({ event: 'wecom.reply', ...meta, request: { streamId, content, finish: true }, response: ackSummary(ack), durationMs: Date.now() - startedAt });
+        }
+        catch (error) {
+            status.count('failures');
+            log.warn('WeCom reply failed');
+            journal.write({ event: 'wecom.reply', level: 'warn', ...meta, request: { streamId, content, finish: true }, error, durationMs: Date.now() - startedAt });
+        }
+    }
+    /**
+     * Answer a command with picker cards, one message instead of a text list
+     * followed by a card: the first page is the passive reply itself, and only a
+     * list longer than one card needs more messages. `text` is the numbered
+     * fallback — it is sent only if WeCom refuses the card.
+     */
+    async function replyCards(message, round, text, cards) {
+        if (closed)
+            return;
+        const content = limitBytes(text, MAX_REPLY_BYTES);
+        const [first, ...restCards] = cards;
+        if (!first) {
+            await reply(message, round, content);
+            return;
+        }
+        const streamId = `stream_${randomUUID()}`;
+        const startedAt = Date.now();
+        const meta = { roundId: round.id, chatId: message.chat, userId: message.user, reqId: message.reqId };
+        try {
+            const ack = await client.replyTemplateCard(message.frame, first);
+            rounds.reply(round, `（选择卡片：${first.main_title?.title ?? '选择'}）`);
+            journal.write({ event: 'wecom.reply', ...meta, request: { templateCard: first }, response: ackSummary(ack), durationMs: Date.now() - startedAt });
+        }
+        catch (error) {
+            status.count('failures');
+            log.warn('WeCom card reply failed; sending the numbered list instead');
+            journal.write({ event: 'wecom.reply', level: 'warn', ...meta, request: { templateCard: first }, error, durationMs: Date.now() - startedAt });
+            rounds.reply(round, content);
+            try {
+                const ack = await client.replyStream(message.frame, streamId, content, true);
+                journal.write({ event: 'wecom.reply', ...meta, request: { streamId, content, finish: true }, response: ackSummary(ack), fallback: 'markdown', durationMs: Date.now() - startedAt });
+            }
+            catch (again) {
+                status.count('failures');
+                journal.write({ event: 'wecom.reply', level: 'warn', ...meta, request: { streamId, content, finish: true }, error: again, durationMs: Date.now() - startedAt });
+            }
+            return;
+        }
+        // A list that needs several cards: the reply carried the first, the rest
+        // follow as ordinary card messages.
+        for (const card of restCards)
+            notify([message.chat], content, 'admin-card', undefined, undefined, card);
+    }
+/* @wecom-addons-hook */
+    async function reply(message, round, text) {
+        return __wecomAddons.reply(message, round, text, (m, r, t) => __wecomAddonsReplyBase(m, r, t));
+    }
+    const commandServices = {
+        // A getter, not the object: `updateSettings` replaces `policy`, and a
+        // command must see the administrator list the operator just saved. Holding
+        // the original object here made a promotion wait for a plugin restart.
+        get policy() { return policy; },
+        directory, selection, interactions, journal,
+        adminActions,
+        sessionController: ctx.sessionController,
+        ops: deps.ops,
+        workspaces: deps.workspaces,
+        adminWorkspaces: router.store,
+        current: currentTarget,
+        async archiveSession(message, sessionId) {
+            // Archive first: if DSH refuses, the binding must not be cleared.
+            await deps.ops.archive(sessionId);
+            selection.clear(message.chat, message.user);
+            for (const binding of router.store.forSession(sessionId)) {
+                await router.store.update(bindingKey(binding.kind, binding.id), { sessionId: '' });
+                journal.write({
+                    event: 'binding.session.reset', binding: bindingKey(binding.kind, binding.id), sessionId, reason: 'archived-by-command',
+                });
+            }
+        },
+        stale: ticket => stale(ticket.bridge) || (routingGenerations.get(ticket.chat) ?? 0) !== ticket.routing,
+        ticket: message => ({ bridge: generation, chat: message.chat, routing: routingGenerations.get(message.chat) ?? 0 }),
+    };
+    async function submitPrompt(message, round, content) {
+        const ticket = generation;
+        const target = await routeTarget(message);
+        if (stale(ticket))
+            return;
+        if (!target.ok) {
+            await reply(message, round, target.message);
+            rounds.complete(round, 'blocked', { response: { reason: 'route-failed' } });
+            return;
+        }
+        const sessionId = target.sessionId;
+        if (interactions.hasQuestion(sessionId)) {
+            await reply(message, round, [
+                title('⏸', '该会话正在等待回答提问'),
+                '',
+                '普通消息不会被当作答案。要回答：点提问卡片上的选项，或点「✏️ 自己回答」后再发文字；',
+                `也可以回复 ${code('/answer 验证码 序号或文字')}。`,
+            ].join('\n'));
+            rounds.complete(round, 'blocked', { response: { reason: 'question-pending' } });
+            return;
+        }
+        const info = await directory.describe(sessionId);
+        round.sessionId = sessionId;
+        round.sessionTitle = info.title;
+        if (info.workspace)
+            round.workspace = info.workspace;
+        // The callback req_id is short-lived: acknowledge before activating the Session.
+        await reply(message, round, [
+            `${title('🚀', '已提交给 DSH')} · ${sessionLabel(info.title)}`,
+            '> 本轮完成后我会在这里通知你；发送 /cancel 可以停止本轮。',
+        ].join('\n'));
+        if (stale(ticket) || lifetime.signal.aborted || !policy.evaluate(parts(message)).accepted) {
+            rounds.complete(round, 'interrupted');
+            return;
+        }
+        if (!target.valid()) {
+            await reply(message, round, routingChangedText());
+            rounds.complete(round, 'interrupted');
+            return;
+        }
+        const request = {
+            requestId: randomUUID(), sessionId, mode: 'queue',
+            content: Array.isArray(content) ? content : [{ type: 'text', text: content }],/* @wecom-addons-hook */
+        };
+        // Register first: the turn may end before prompt() resolves.
+        rounds.awaitTurn(round, request.requestId);
+        const startedAt = Date.now();
+        const meta = { roundId: round.id, sessionId, requestId: request.requestId, chatId: message.chat, userId: message.user };
+        try {
+            const response = await ctx.sessionController.prompt(request, lifetime.signal);
+            status.count('prompts');
+            journal.write({ event: 'dsh.prompt', ...meta, request, response, durationMs: Date.now() - startedAt });
+        }
+        catch (error) {
+            status.count('failures');
+            journal.write({ event: 'dsh.prompt', level: 'warn', ...meta, request, error, durationMs: Date.now() - startedAt });
+            rounds.complete(round, 'prompt-failed', { response: { error } });
+            if (!stale(ticket)) {
+                outbox.enqueue({ chat: message.chat, text: promptFailedNotice(sessionId, info.title), kind: 'prompt-failed', sessionId, roundIds: [round.id] });
+            }
+        }
+    }
+    /**
+     * Quoting (replying to) one of this Bot's own per-Session notices carries
+     * that notice's embedded locator code (`定位码`) back on `quotedText`, even
+     * though the WeCom callback never echoes the quoted message's id. Only an
+     * administrator may act on it: for everyone else the message keeps going to
+     * their own Session. An unresolved or missing quote changes nothing.
+     */
+    async function applyQuotedSession(message, round) {
+        if (!message.quotedText)
+            return;
+        const hint = extractSessionPointer(message.quotedText);
+        if (!hint)
+            return;
+        if (message.chatType !== 'single' || !policy.isAdmin(message.user)) {
+            journal.write({
+                event: 'wecom.quote', roundId: round.id, chatId: message.chat, userId: message.user,
+                hint, outcome: 'not-admin',
+            });
+            return;
+        }
+        const resolved = await directory.resolve(hint);
+        if (!resolved.ok) {
+            journal.write({
+                event: 'wecom.quote', level: 'debug', roundId: round.id,
+                chatId: message.chat, userId: message.user, hint, outcome: resolved.reason,
+            });
+            return;
+        }
+        selection.set(message.chat, message.user, resolved.session.sessionId);
+        journal.write({
+            event: 'wecom.quote', roundId: round.id, chatId: message.chat, userId: message.user,
+            hint, sessionId: resolved.session.sessionId,
+        });
+    }
+    /**
+     * One in-flight message per conversation, in arrival order.
+     *
+     * `handleFrame` awaits real work (routing store writes, Session creation,
+     * the prompt) while the socket hands frames over as fast as WeCom sends
+     * them. Two messages typed in a row therefore used to overlap: both saw a
+     * member with no Session yet, both created one, and the second message was
+     * submitted to a Session nobody was bound to — the person's two messages
+     * ended up in two conversations in the sidebar. Serializing per chat keeps
+     * the order someone typed in, without making one conversation wait behind
+     * another's Session creation.
+     */
+    const chains = new Map();
+    function serialize(chat, task) {
+        const previous = chains.get(chat) ?? Promise.resolve();
+        // `then(task, task)`: a failed message must not stall the conversation.
+        const run = previous.then(task, task);
+        // The chain tail never rejects, so one bad frame cannot poison the queue;
+        // the caller still sees the rejection.
+        const tail = run.catch(() => { });
+        chains.set(chat, tail);
+        void tail.then(() => { if (chains.get(chat) === tail)
+            chains.delete(chat); });
+        return run;
+    }
+    /** Resolves once every queued message has been handled. */
+    async function whenIdle() {
+        for (;;) {
+            const pending = [...chains.values()];
+            if (!pending.length)
+                return;
+            await Promise.all(pending);
+        }
+    }
+    async function handleFrame(frame) {
+        if (closed)
+            return;
+        const message = parseInbound(frame, settings.botId);
+        if (!message) {
+            journal.write({ event: 'wecom.message.ignored', level: 'debug', reason: 'invalid-or-foreign-frame', frame });
+            return;
+        }
+        if (!replay.first(message.msgId)) {
+            journal.write({ event: 'wecom.message.duplicate', level: 'debug', msgId: message.msgId, chatId: message.chat, userId: message.user });
+            return;
+        }
+        return await serialize(message.chat, () => handleMessage(message));
+    }
+    async function handleMessage(message) {
+        // A queued message may wait out a bridge rebuild; drop it instead of
+        // spending a round on a conversation that no longer has a live socket.
+        if (closed)
+            return;
+        const decision = policy.evaluate(parts(message));
+        observations.record({
+            chat: message.chat, user: message.user, chatType: message.chatType,
+            accepted: decision.accepted,
+            // Only a refused message keeps its text, so the page can show the
+            // operator what an unknown sender actually wrote.
+            ...(message.text ? { text: message.text } : {}),
+        });
+        status.count('received');
+        const round = rounds.begin({
+            chatId: message.chat, userId: message.user, chatType: message.chatType, msgId: message.msgId,
+            reqId: message.reqId, msgtype: message.msgtype, ...(message.text !== undefined ? { text: message.text } : {}),
+        });
+        journal.write({
+            event: 'wecom.message', roundId: round.id,
+            chatId: message.chat, userId: message.user, chatType: message.chatType, msgId: message.msgId, msgtype: message.msgtype,
+            decision: decision.accepted ? 'accepted' : 'rejected', ...(decision.accepted ? {} : { reason: decision.reason }),
+            frame: message.frame,
+        });
+        if (!decision.accepted) {
+            // A refused sender is told once per message that it needs an operator:
+            // the reply is the only way a person learns the Bot exists but will not
+            // answer yet. The settings page lists it under 「未授权用户」, where
+            // assigning it to a group is what authorizes it.
+            status.count('rejected');
+            await reply(message, round, unauthorizedText());
+            rounds.complete(round, 'rejected', { response: { reason: decision.reason } });
+            return;
+        }
+        // Only an explicit page assignment creates membership. Administrative
+        // commands and plain messages must never implicitly add anyone to a group.
+        const ticket = generation;
+        if (stale(ticket))
+            return;
+/* @wecom-addons-hook */
+        if (message.msgtype !== 'text') {
+            if (await __wecomAddons.handleImage(message, round)) return;
+            await reply(message, round, `${title('⚠️', '目前只支持文本消息')}\n\n图片、语音、文件暂时无法提交给 DSH。`);
+            rounds.complete(round, 'unsupported');
+            return;
+        }
+        const content = message.text?.trim() ?? '';
+        if (!content) {
+            await reply(message, round, `${title('⚠️', '消息内容为空')}\n\n发送文字内容即可继续这个会话。`);
+            rounds.complete(round, 'unsupported');
+            return;
+        }
+        if (byteLength(content) > MAX_INBOUND_BYTES) {
+            await reply(message, round, title('⚠️', '消息过长') + '\n\n请缩短后再发送。');
+            rounds.complete(round, 'blocked', { response: { reason: 'too-long' } });
+            return;
+        }
+        await applyQuotedSession(message, round);
+        if (stale(ticket))
+            return;
+/* @wecom-addons-hook */
+        if (await __wecomAddons.handleCommandText(message, round, content)) return;
+        const command = parseCommand(content);
+        // A person who tapped 「自己回答」 is answering with this very message —
+        // unless they chose to send a command instead, which drops the intent.
+        const armed = interactions.takeArmed(message.chat, message.user);
+        if (armed && !command) {
+            round.command = 'answer';
+            await answerArmed(message, round, armed, content);
+            rounds.complete(round, 'command');
+            return;
+        }
+        if (command) {
+            round.command = command.name;
+            await runCommand(commandServices, {
+                message, round,
+                reply: text => reply(message, round, text),
+                replyCards: (text, cards) => replyCards(message, round, text, cards),
+            }, command);
+            try { if (command.name === 'new') await __wecomAddons.autoSubscribeNewSession(message); } catch { }
+            rounds.complete(round, 'command');
+            return;
+        }/* @wecom-addons-hook */
+/* @wecom-addons-hook */
+        if (await __wecomAddons.handlePlainText(message, round, content)) return;
+        await submitPrompt(message, round, content);
+    }
+    /** The message that follows a tap on 「自己回答」: a free-text answer, never a prompt. */
+    async function answerArmed(message, round, armed, content) {
+        const state = interactions.findQuestion(armed.nonce);
+        const [current, ...rest] = armed.awaiting;
+        if (!state?.active() || !current) {
+            // The question was answered elsewhere or timed out: say so rather than
+            // sending an answer to nobody as a brand new prompt.
+            await reply(message, round, interactionIgnoredText());
+            return;
+        }
+        const target = await currentTarget(message);
+        const mayAnswer = target.sessionId === state.sessionId
+            || (policy.isAdmin(message.user) && message.chatType === 'single' && await directory.permitted(state.sessionId));
+        if (closed || !mayAnswer || !state.active()) {
+            await reply(message, round, interactionIgnoredText());
+            return;
+        }
+        // Verbatim, even when it looks like an option number; what the card already
+        // fixed for this question (ticked next to 「其他」) is kept alongside it.
+        const typed = { id: current.id, selected: [...current.picked], custom: content };
+        const done = [...armed.done, typed];
+        journal.write({ event: 'dsh.question.answer', source: 'typed', roundId: round.id, sessionId: state.sessionId, questionId: current.id, answer: typed, remaining: rest.length });
+        if (rest.length) {
+            interactions.arm(message.chat, message.user, { nonce: armed.nonce, done, awaiting: rest });
+            const next = state.questions.findIndex(question => question.id === rest[0].id);
+            await reply(message, round, typeAnswerPrompt(next + 1, rest.length));
+            return;
+        }
+        const answers = state.questions.flatMap(question => done.filter(item => item.id === question.id));
+        const result = await state.submit({ answers });
+        await reply(message, round, result === 'closed' ? interactionIgnoredText()
+            : result === 'submitted' ? interactionSubmittedText('question') : title('✅', '答案已提交给 DSH'));
+    }
+    const notifiedEnds = new WeakSet();
+    async function onTurnEnd(session, end, summary) {
+        if (closed || notifiedEnds.has(end))
+            return [];
+        notifiedEnds.add(end);
+        const reason = end.data?.reason?.kind ?? 'unknown';
+        // A GUI-origin error matters to scoped operators too, with no Bot round.
+        if (reason !== 'completed' && reason !== 'error' && !rounds.hasPending(session.id))
+            return [];
+        const kind = reason === 'error' ? 'session-error' : 'turn-complete';
+        const chats = await recipients(session.id, kind);
+        if (closed || !chats.length)
+            return [];
+        const info = await directory.describe(session.id);
+        if (closed)
+            return [];
+        const turn = summary();
+        const safe = turn.failure?.code ? { ...turn, failure: { ...turn.failure, code: scrub(turn.failure.code) } } : turn;
+/* @wecom-addons-hook */
+        const __turnChunks = __wecomAddons.turnCompleteChunks(safe, info, kind);
+        if (__turnChunks) {
+            for (const __chunk of __turnChunks) notify(chats, turnCompleteNotice(__chunk, info), kind, session.id);
+        } else {
+            notify(chats, turnCompleteNotice(safe, info), kind, session.id);
+        }
+        return chats;
+    }
+    async function onSessionError(sessionId) {
+        if (closed)
+            return [];
+        const chats = await recipients(sessionId, 'session-error');
+        const info = await directory.describe(sessionId);
+        if (closed)
+            return [];
+        notify(chats, sessionErrorNotice(sessionId, info.title, info.workspace), 'session-error', sessionId);
+        return chats;
+    }
+    async function onQuestion(request, next, delivery) {
+        const sessionId = request.agent?.id;
+        const ticket = generation;
+        if (closed || !sessionId || !request.questions?.length || request.signal?.aborted)
+            return next();
+        const chats = await recipients(sessionId, 'question');
+        if (stale(ticket) || request.signal?.aborted || !chats.length)
+            return next();
+        const info = await directory.describe(sessionId);
+        if (stale(ticket) || request.signal?.aborted)
+            return next();
+        // A plan review can be answered on WeCom: push the full plan as a file to
+        // every recipient chat, then fall through to the standard question-card
+        // chain (Approve / Keep planning / free-text). Only the official text
+        // notice remains as a fallback when the interaction transport is down.
+        if (request.questions.some(q => q.intent?.kind === 'plan-review' || Boolean(q.detail))) {
+            try {
+                journal.write({ event: 'dsh.question', sessionId, delegated: 'review-wecom', questions: request.questions, chats });
+                void __wecomAddons.pushPlanDocument(chats, request.questions, info.title);
+            } catch (error) {
+                journal.write({ event: 'dsh.question', sessionId, delegated: 'review', questions: request.questions, chats, error: String(error && error.message || error) });
+                notify(chats, reviewNotice(sessionId, info.title), 'review', sessionId);
+                return next();
+            }
+        }
+        if (deps.notificationOnly) {
+            notify(chats, reviewNotice(sessionId, info.title), 'review', sessionId);
+            return next();
+        }
+        const wait = interactions.waitQuestion(sessionId, request.questions, settings.answerTimeoutMs, request.signal, delivery, chats);
+        if (!wait)
+            return next();
+        journal.write({ event: 'dsh.question', sessionId, nonce: wait.nonce, questions: request.questions, chats, timeoutMs: settings.answerTimeoutMs });
+        // One question with options is answered on a card; anything else keeps the typed reply.
+        const kind = questionCardKind(request.questions);
+        const card = kind ? questionCard(info.title, request.questions, wait.nonce, settings.answerTimeoutMs) : undefined;
+        // A checkbox or dropdown card cannot hold the whole question (see
+        // `questionBodyNotice`): say it in full first, then send the controls.
+        if (kind === 'checkbox' || kind === 'dropdowns') {
+            notify(chats, questionBodyNotice(info.title, request.questions), 'question', sessionId, wait.nonce);
+        }
+        notify(chats, questionNotice(sessionId, info.title, request.questions, wait.nonce, settings.answerTimeoutMs), 'question', sessionId, wait.nonce, card, card ? questionMemo(info.title, request.questions, wait.nonce, Date.now()) : undefined);
+        const answer = await wait.result;
+        journal.write({ event: 'dsh.question.result', sessionId, nonce: wait.nonce, outcome: answer ? 'answered' : 'fallback', ...(answer ? { answer } : {}) });
+        const said = answer ? describeAnswers(request.questions, answer.answers) : '';
+        if (answer) {
+            cards.close(wait.nonce, said ? { outcome: 'answered', summary: said } : { outcome: 'closed' });
+            return answer;
+        }
+        // Nobody here decided (timed out, or the DSH page took it): the cards are
+        // dead from now on, and say what the DSH page answers once it does.
+        cards.close(wait.nonce, { outcome: 'closed' });
+        const settled = await next();
+        const later = describeAnswers(request.questions, settled.answers);
+        if (later)
+            cards.close(wait.nonce, { outcome: 'answered', summary: later });
+        return settled;
+    }
+    /**
+     * An approval answered with a card button instead of a typed code.
+     *
+     * The nonce rides in the card's `task_id`, so the same registry lookup and
+     * the same administrator/private-chat checks as `/approve` apply. WeCom has
+     * no disabled button: replacing the card with one that has none is what stops
+     * a second tap, so the replacement must land inside the five seconds WeCom
+     * allows — and the verdict is still spoken in text if that fails.
+     */
+    async function onCardEvent(frame) {
+        const event = parseCardEvent(frame);
+        const meta = { source: 'card', userId: event.userId, chatId: event.chatId, nonce: event.nonce, action: event.action ?? 'unknown' };
+        if (!event.action || !event.nonce) {
+            journal.write({ event: 'wecom.card.ignored', level: 'debug', ...meta, reason: 'unknown-button-or-task' });
+            return;
+        }
+        if (event.kind === 'question')
+            return onQuestionCardEvent(frame, event, meta);
+        if (event.kind === 'admin')
+            return onAdminCardEvent(frame, event, meta);
+        const state = interactions.findApproval(event.nonce);
+        const admin = settings.adminUserIds.includes(event.userId);
+        // A card is replaced for every recipient of that chat, so a tap by anybody
+        // else must not touch it: rewriting the card would wipe live buttons the
+        // administrator still needs.
+        //
+        // A request that is already closed (answered on the DSH page, by text, or
+        // timed out) has no pending state left, but its card is still live on the
+        // phone. An administrator tapping it deserves a dead card, not silence.
+        // (A tombstone is not required: the registry forgets after a while and on every restart.)
+        const stale = !state && admin;
+        if (!stale && (!state || !admin || !state.privateChats.has(event.chatId))) {
+            journal.write({ event: 'wecom.card.rejected', ...meta, admin, reason: 'not-the-asking-administrator' });
+            return;
+        }
+        // Another tap is already submitting: it will settle the card itself, and a
+        // second replacement would overwrite its verdict with “expired”.
+        if (state && !state.active()) {
+            journal.write({ event: 'wecom.card.ignored', level: 'debug', ...meta, reason: 'already-submitting' });
+            return;
+        }
+        // A card whose request is gone still has its record: how it ended, and what it said.
+        const memo = cards.recall(event.taskId);
+        let outcome = state ? 'ignored' : closureOutcome(memo?.closed).outcome;
+        if (state?.active() && !closed) {
+            const permitted = await directory.permitted(state.sessionId);
+            if (permitted && !state.active() && !closed) {
+                // Lost the race while checking scope: whoever won settles the card.
+                journal.write({ event: 'wecom.card.ignored', level: 'debug', ...meta, reason: 'already-submitting' });
+                return;
+            }
+            if (permitted && state.active() && !closed) {
+                const verdict = event.action === 'approve' ? 'allowed-once' : 'rejected';
+                const submission = await state.submit(verdict);
+                outcome = submission === 'closed' ? 'ignored' : verdict;
+            }
+        }
+        journal.write({ event: 'dsh.approval.answer', ...meta, sessionId: state?.sessionId, toolName: state?.toolName, outcome, admin });
+        await settleCard(frame, event.chatId, meta, approvalSettledCards(outcome, state?.toolName, event.taskId, memo));
+    }
+    /**
+     * Replace a tapped card with one that has no live buttons; if WeCom refuses
+     * every replacement, say the verdict in text so the tap is never silent.
+     */
+    async function settleCard(frame, chatId, meta, candidates) {
+        for (const [index, card] of candidates.entries()) {
+            try {
+                await client.updateTemplateCard(frame, card);
+                journal.write({ event: 'wecom.card.updated', ...meta, index, cardType: card.card_type });
+                return;
+            }
+            catch (error) {
+                journal.write({ event: 'wecom.card.update.failed', level: 'warn', ...meta, index, cardType: card.card_type, error });
+            }
+        }
+        const settled = candidates[0];
+        try {
+            await client.sendMessage(chatId, { msgtype: 'markdown', markdown: { content: `${settled.main_title?.title ?? ''} · ${settled.main_title?.desc ?? ''}` } });
+            journal.write({ event: 'wecom.card.text-fallback', ...meta });
+        }
+        catch (error) {
+            journal.write({ event: 'wecom.card.lost', level: 'warn', ...meta, error });
+        }
+    }
+    /**
+     * A question answered on its card: a button, ticked boxes, or dropdowns.
+     *
+     * Unlike an approval, the chat may be a group, so a tap is only honoured when
+     * it comes from a chat the question was announced to, by somebody the access
+     * policy lets talk there, while the Session is still that chat's (or an
+     * administrator's, in a private chat, within scope) at the moment of the tap.
+     *
+     * What a tap means is decided first (`plan`), then done: an answer is
+     * submitted, a typed answer is asked for, or the person is told what is
+     * missing. A frame this plugin cannot read is never guessed at.
+     */
+    async function onQuestionCardEvent(frame, event, meta) {
+        const state = interactions.findQuestion(event.nonce);
+        const chatType = event.chatId === event.userId ? 'single' : 'group';
+        const entitled = policy.evaluate({ chat: event.chatId, user: event.userId, chatType }).accepted;
+        const tell = (text) => client.sendMessage(event.chatId, { msgtype: 'markdown', markdown: { content: text } }).catch(() => undefined);
+        // A card outlives its question — answered elsewhere, timed out, or lost with
+        // a restart — and is still live on the phone. Whoever may talk in that chat
+        // deserves a dead card, not WeCom's bare 「ok」; anybody else changes nothing.
+        if (!state) {
+            if (!entitled) {
+                journal.write({ event: 'wecom.card.rejected', ...meta, reason: 'not-in-the-asked-chat' });
+                return;
+            }
+            journal.write({ event: 'wecom.card.stale', ...meta, closed: interactions.wasClosed(event.nonce) });
+            const memo = cards.recall(event.taskId);
+            const ended = closureOutcome(memo?.closed);
+            await settleCard(frame, event.chatId, meta, questionSettledCards(ended.outcome, ended.summary, event.taskId, memo));
+            return;
+        }
+        if (!entitled || !state.chats.has(event.chatId)) {
+            journal.write({ event: 'wecom.card.rejected', ...meta, reason: 'not-in-the-asked-chat' });
+            return;
+        }
+        if (!state.active()) {
+            journal.write({ event: 'wecom.card.ignored', level: 'debug', ...meta, reason: 'already-submitting' });
+            return;
+        }
+        const boundHere = router.forSession(state.sessionId).some(binding => binding.id === event.chatId);
+        const adminHere = chatType === 'single' && policy.isAdmin(event.userId) && await directory.permitted(state.sessionId);
+        if (closed || !(boundHere || adminHere) || !state.active()) {
+            journal.write({ event: 'wecom.card.rejected', ...meta, reason: 'not-bound-to-this-chat' });
+            return;
+        }
+        const questions = state.questions;
+        const label = (question, index) => question.options?.[index]?.label;
+        const hint = (text, detail, unreadable = false) => ({ kind: 'hint', text, detail, unreadable });
+        const unreadable = () => hint('没能读取卡片上的选择，请改为回复文字作答', `也可以回复 ${code(`/answer ${state.nonce} ${questions.length === 1 ? '序号' : '题号 序号'}`)}。`, true);
+        let plan;
+        if (questions.length === 1) {
+            const question = questions[0];
+            if (event.action === 'option' && event.option !== undefined && label(question, event.option) !== undefined) {
+                plan = { kind: 'answers', answers: [{ id: question.id, selected: [label(question, event.option)] }], summary: label(question, event.option) };
+            }
+            else if (event.action === 'other') {
+                plan = { kind: 'type', done: [], awaiting: [{ id: question.id, picked: [] }] };
+            }
+            else if (event.action === 'submit') {
+                const picked = (event.selected ?? []).flatMap(index => label(question, index) === undefined ? [] : [label(question, index)]);
+                if (event.selected === undefined)
+                    plan = unreadable();
+                else if (event.other) {
+                    // Ticked next to 「其他」: what was ticked is kept, the typed text is added to it.
+                    plan = question.multiSelect || !picked.length
+                        ? { kind: 'type', done: [], awaiting: [{ id: question.id, picked }] }
+                        : hint('这道题只能选择一个选项', '取消其他选项后再点「提交」。');
+                }
+                else if (!picked.length)
+                    plan = hint('还没有勾选任何选项', `也可以回复 ${code(`/answer ${state.nonce} 序号`)}。`);
+                else if (!question.multiSelect && picked.length > 1)
+                    plan = hint('这道题只能选择一个选项', `也可以回复 ${code(`/answer ${state.nonce} 序号`)}。`);
+                else
+                    plan = { kind: 'answers', answers: [{ id: question.id, selected: picked }], summary: picked.join('、') };
+            }
+        }
+        else if (event.action === 'submit') {
+            const chosen = event.chosen;
+            const unset = chosen === undefined ? [] : questions.flatMap((q, n) => {
+                const value = chosen[questionKey(n)];
+                return value === 'other' || (typeof value === 'number' && label(q, value) !== undefined) ? [] : [n + 1];
+            });
+            if (chosen === undefined)
+                plan = unreadable();
+            else if (unset.length)
+                plan = hint(`还没有选择：问题 ${unset.join('、')}`, '每道题都选好后再点「提交」。');
+            else {
+                const done = [];
+                const awaiting = [];
+                questions.forEach((q, n) => {
+                    const value = chosen[questionKey(n)];
+                    if (value === 'other')
+                        awaiting.push({ id: q.id, picked: [] });
+                    else
+                        done.push({ id: q.id, selected: [label(q, value)] });
+                });
+                plan = awaiting.length ? { kind: 'type', done, awaiting }
+                    : { kind: 'answers', answers: done, summary: done.map((answer, n) => `${n + 1}. ${answer.selected[0]}`).join('；') };
+            }
+        }
+        if (!plan) {
+            journal.write({ event: 'wecom.card.ignored', level: 'debug', ...meta, reason: 'unknown-button-or-task' });
+            return;
+        }
+        if (plan.kind === 'hint') {
+            journal.write({ event: 'wecom.card.unreadable', level: plan.unreadable ? 'warn' : 'info', ...meta, sessionId: state.sessionId, reason: plan.text, ...(plan.unreadable ? { frame: frame.body } : {}) });
+            await tell(`${title('⚠️', plan.text)}\n> ${plan.detail}`);
+            return;
+        }
+        if (plan.kind === 'type') {
+            // A card cannot take typed text: the person's next plain message in this
+            // chat becomes the answer. The card keeps its controls, so they can still
+            // change their mind and tap an option.
+            interactions.arm(event.chatId, event.userId, { nonce: state.nonce, done: plan.done, awaiting: plan.awaiting });
+            const first = questions.findIndex(question => question.id === plan.awaiting[0].id);
+            journal.write({ event: 'dsh.question.armed', ...meta, sessionId: state.sessionId, questionIds: plan.awaiting.map(entry => entry.id) });
+            await tell(typeAnswerPrompt(questions.length > 1 ? first + 1 : undefined, plan.awaiting.length));
+            return;
+        }
+        const submission = await state.submit({ answers: plan.answers });
+        const outcome = submission === 'closed' ? 'ignored' : 'answered';
+        journal.write({ event: 'dsh.question.answer', ...meta, source: 'card', sessionId: state.sessionId, questionId: questions[0]?.id, outcome, ...(outcome === 'answered' ? { answer: plan.summary } : {}) });
+        await settleCard(frame, event.chatId, meta, questionSettledCards(outcome, plan.summary, event.taskId, cards.recall(event.taskId)));
+    }
+    /**
+     * An administrator answering a `/new` or `/session` picker card.
+     *
+     * The card's `task_id` carries the nonce of one page of a group, and the
+     * group remembers the choices. A tap is honoured only from the same
+     * administrator in the same private chat; a forwarded copy, a demoted
+     * administrator or a different chat changes nothing. A card that outlived
+     * its group is still replaced by a dead card, so no tap is ever silent.
+     */
+    async function onAdminCardEvent(frame, event, meta) {
+        if (closed)
+            return;
+        const ticket = generation;
+        const tell = (text) => notify([event.chatId], text, 'admin-card');
+        const entitled = policy.isAdmin(event.userId) && event.chatId === event.userId;
+        const found = adminActions.find(event.nonce);
+        if (!found) {
+            if (!entitled) {
+                journal.write({ event: 'wecom.card.rejected', ...meta, reason: 'not-the-asking-administrator' });
+                return;
+            }
+            const ended = adminActions.outcome(event.nonce);
+            if (!ended) {
+                journal.write({ event: 'wecom.card.stale', ...meta });
+                await settleCard(frame, event.chatId, meta, adminSettledCards('expired', undefined, event.taskId));
+                return;
+            }
+            if (ended.group.chat !== event.chatId || ended.group.user !== event.userId) {
+                journal.write({ event: 'wecom.card.rejected', ...meta, reason: 'not-the-asking-chat' });
+                return;
+            }
+            journal.write({ event: 'wecom.card.stale', ...meta, outcome: ended.outcome });
+            await settleCard(frame, event.chatId, meta, adminSettledCards(ended.outcome, ended.summary, event.taskId));
+            return;
+        }
+        const { group } = found;
+        if (!entitled || group.chat !== event.chatId || group.user !== event.userId) {
+            journal.write({ event: 'wecom.card.rejected', ...meta, reason: 'not-the-asking-administrator' });
+            return;
+        }
+        // A routing edit also invalidates the choice: the next message must not
+        // land in a Session chosen against the old membership.
+        const routing = routingGenerations.get(group.chat) ?? 0;
+        const current = () => !closed && generation === ticket && (routingGenerations.get(group.chat) ?? 0) === routing;
+        if (event.action === 'cancel') {
+            if (!adminActions.begin(event.nonce)) {
+                journal.write({ event: 'wecom.card.ignored', level: 'debug', ...meta, reason: 'already-submitting' });
+                return;
+            }
+            adminActions.complete(group.id, 'cancelled');
+            tell(title('↩️', '已取消本次选择'));
+            await settleCard(frame, event.chatId, meta, adminSettledCards('cancelled', undefined, event.taskId));
+            return;
+        }
+        const options = group.kind === 'workspace' ? group.workspaces : group.sessions;
+        let index;
+        if (event.action === 'option') {
+            index = event.option;
+        }
+        else if (event.action === 'submit') {
+            if (event.selected === undefined) {
+                tell(adminSelectionHintText('unreadable'));
+                return;
+            }
+            if (!event.selected.length) {
+                tell(adminSelectionHintText('none'));
+                return;
+            }
+            if (event.selected.length > 1) {
+                tell(adminSelectionHintText('many'));
+                return;
+            }
+            index = event.selected[0];
+        }
+        else {
+            journal.write({ event: 'wecom.card.ignored', level: 'debug', ...meta, reason: 'unknown-button' });
+            return;
+        }
+        if (index === undefined || !Number.isInteger(index) || index < 0 || index >= options.length) {
+            tell(adminSelectionHintText('unreadable'));
+            return;
+        }
+        if (!adminActions.begin(event.nonce)) {
+            journal.write({ event: 'wecom.card.ignored', level: 'debug', ...meta, reason: 'already-submitting' });
+            return;
+        }
+        if (group.kind === 'workspace') {
+            const picked = group.workspaces[index];
+            if (group.purpose === 'new') {
+                try {
+                    const created = await createSessionForAdmin(commandServices, {
+                        chat: group.chat, user: group.user, workspace: picked.path,
+                    }, current);
+                    if (!created || !current()) {
+                        adminActions.release(event.nonce);
+                        return;
+                    }
+                    adminActions.complete(group.id, 'created', picked.title);
+                    tell(newSessionText(created.workspaceTitle, created.sessionId));
+                    await settleCard(frame, event.chatId, meta, adminSettledCards('created', picked.title, event.taskId));
+                }
+                catch (error) {
+                    adminActions.release(event.nonce);
+                    journal.write({ event: 'wecom.admin.create.failed', level: 'warn', ...meta, error });
+                    if (current()) {
+                        tell([title('⚠️', '新建会话失败'), '', inline(error instanceof Error ? error.message : String(error), 300)].join('\n'));
+                    }
+                }
+                return;
+            }
+            try {
+                const stage = await sessionsForWorkspace(commandServices, {
+                    chat: group.chat, user: group.user, workspace: picked, groupId: group.id,
+                    ...(group.currentSessionId ? { currentId: group.currentSessionId } : {}),
+                }, current);
+                if (!stage || !current())
+                    return;
+                if (!stage.cards.length) {
+                    tell(stage.text);
+                }
+                else {
+                    for (const card of stage.cards) {
+                        notify([event.chatId], stage.text, 'admin-card', undefined, undefined, card);
+                    }
+                }
+                await settleCard(frame, event.chatId, meta, adminSettledCards('selected', picked.title, event.taskId));
+            }
+            catch (error) {
+                adminActions.release(event.nonce);
+                journal.write({ event: 'wecom.admin.sessions.failed', level: 'warn', ...meta, error });
+                if (current()) {
+                    tell([title('⚠️', '读取 DSH 会话列表失败'), '', '请稍后重试，或到 DSH 页面查看。'].join('\n'));
+                }
+            }
+            return;
+        }
+        const picked = group.sessions[index];
+        const switched = await switchSessionForAdmin(commandServices, {
+            chat: group.chat, user: group.user, sessionId: picked.sessionId,
+        }, current);
+        if (!switched) {
+            if (!current())
+                return;
+            journal.write({ event: 'wecom.admin.switch.refused', ...meta, sessionId: picked.sessionId });
+            adminActions.complete(group.id, 'expired');
+            tell(title('⚠️', '该会话已不可用') + '\n> 它可能已归档，或不在当前管理员的 Workspace 范围内。');
+            await settleCard(frame, event.chatId, meta, adminSettledCards('expired', undefined, event.taskId));
+            return;
+        }
+        adminActions.complete(group.id, 'switched', picked.title ?? picked.sessionId);
+        tell(sessionSwitchedText(picked.title, picked.workspace, picked.sessionId));
+        await settleCard(frame, event.chatId, meta, adminSettledCards('switched', picked.title ?? picked.sessionId, event.taskId));
+    }
+    async function onApproval(request, next, delivery) {
+        const sessionId = request.agent?.id;
+        if (closed || !sessionId)
+            return next();
+        // A tool call belongs to whoever operates the deployment, not to the person
+        // whose message triggered it: every administrator is told, no group member
+        // (and no non-administrator private chat) ever is.
+        const ticket = generation;
+        const info = await directory.describe(sessionId);
+        const permitted = await directory.permitted(sessionId);
+        if (stale(ticket) || request.signal?.aborted)
+            return next();
+        const admins = permitted ? [...settings.adminUserIds] : [];
+        if (!admins.length) {
+            journal.write({ event: 'dsh.approval', sessionId, toolName: request.toolName, remote: false, chats: [] });
+            return next();
+        }
+        const meta = { sessionId, toolName: request.toolName, ...(request.callId ? { callId: request.callId } : {}) };
+        // Whoever the Session is bound to and is not an administrator cannot approve,
+        // but is told what is being asked and that an administrator has been asked.
+        const waiting = [...new Set(router.forSession(sessionId).map(binding => binding.id))].filter(chat => !admins.includes(chat));
+        const tellWaiting = (nonce) => notify(waiting, approvalWaitingNotice(info.title, request), 'approval-waiting', sessionId, nonce);
+        if (deps.notificationOnly) {
+            journal.write({ event: 'dsh.approval', ...meta, remote: false, chats: admins });
+            tellWaiting();
+            notify(admins, approvalNotice(sessionId, info.title, request), 'approval', sessionId);
+            return next();
+        }
+        const wait = interactions.waitApproval(sessionId, {
+            toolName: request.toolName, privateChats: admins, ...(request.callId ? { callId: request.callId } : {}),
+        }, settings.approvalTimeoutMs, request.signal, delivery);
+        if (!wait) {
+            tellWaiting();
+            notify(admins, approvalNotice(sessionId, info.title, request), 'approval', sessionId);
+            return next();
+        }
+        journal.write({ event: 'dsh.approval', ...meta, remote: true, nonce: wait.nonce, chats: admins, timeoutMs: settings.approvalTimeoutMs });
+        // Tied to the nonce: if the request is settled before this is sent, it is dropped.
+        tellWaiting(wait.nonce);
+        notify(admins, approvalNotice(sessionId, info.title, request, wait.nonce, settings.approvalTimeoutMs), 'approval-request', sessionId, wait.nonce, approvalCard(info.title, request, wait.nonce, settings.approvalTimeoutMs), approvalMemo(info.title, request, wait.nonce, Date.now()));
+        const outcome = await wait.result;
+        journal.write({ event: 'dsh.approval.result', ...meta, nonce: wait.nonce, outcome: outcome ?? 'fallback' });
+        if (outcome) {
+            cards.close(wait.nonce, { outcome });
+            return outcome;
+        }
+        cards.close(wait.nonce, { outcome: 'closed' });
+        const settled = await next();
+        cards.close(wait.nonce, { outcome: settled });
+        return settled;
+    }
+    function start() {
+        if (closed || started)
+            throw new Error('WeCom bridge cannot be started twice');
+        started = true;
+        generation++;
+        status.set('connecting');
+        client.on('connected', () => journal.write({ event: 'wecom.socket', state: 'connected' }));
+        client.on('authenticated', () => {
+            displaced = false;
+            status.set('online');
+            outbox.setOnline(true);
+            __wecomAddons.notifyBoot();
+        });/* @wecom-addons-hook */
+        client.on('reconnecting', (attempt) => {
+            if (!displaced)
+                status.set('reconnecting', `第 ${attempt} 次重连`);
+        });
+        client.on('disconnected', (reason) => {
+            outbox.setOnline(false);
+            if (!displaced)
+                status.set('offline', scrub(String(reason ?? '')).slice(0, 200) || undefined);
+        });
+        client.on('error', (error) => {
+            outbox.setOnline(false);
+            log.warn('WeCom socket error (details in the plugin journal)');
+            status.set('error', scrub(error?.message ?? String(error)).slice(0, 200));
+        });
+        client.on('event.disconnected_event', () => {
+            displaced = true;
+            outbox.setOnline(false);
+            log.warn('WeCom Bot was taken over by another connection; resolve the duplicate before reconnecting');
+            status.set('displaced', '同一个 Bot 在别处建立了新连接，本连接已被断开');
+        });
+        client.on('event', (frame) => journal.write({ event: 'wecom.event', level: 'debug', frame }));
+        client.on('event.template_card_event', (frame) => {
+            void onCardEvent(frame).catch(error => {
+                log.warn('WeCom card event failed (details in the plugin journal)');
+                journal.write({ event: 'bridge.error', level: 'error', stage: 'card', error });
+            });
+        });
+        client.on('message', (frame) => {
+            void handleFrame(frame).catch(error => {
+                log.error('WeCom callback failed (details in the plugin journal)');
+                journal.write({ event: 'bridge.error', level: 'error', stage: 'message', error });
+            });
+        });
+        const offQuestion = deps.brokeredInteractions ? undefined : ctx.on('user-questions/request', onQuestion);
+        const offApproval = deps.brokeredInteractions ? undefined : ctx.on('approval/request', onApproval);
+        const stop = () => {
+            if (closed)
+                return;
+            closed = true;
+            generation++;
+            lifetime.abort();
+            interactions.cancelAll();
+            adminActions.cancelAll();
+            outbox.clear();
+            offQuestion?.();
+            offApproval?.();
+            try {
+                __wecomAddons.dispose?.();
+            }
+            catch {
+                log.warn('WeCom addons dispose failed');
+            }/* @wecom-addons-hook */
+            try {
+                client.disconnect();
+            }
+            catch {
+                log.warn('WeCom disconnect failed');
+            }
+            try {
+                client.removeAllListeners();
+            }
+            catch {
+                log.warn('WeCom listener cleanup failed');
+            }
+        };
+        try {
+            client.connect();
+        }
+        catch (error) {
+            stop();
+            status.set('error', scrub(error instanceof Error ? error.message : String(error)).slice(0, 200));
+            throw new Error('WeCom connection failed');
+        }
+        return stop;
+    }
+    return {
+        start, handleFrame, whenIdle, onTurnEnd, onQuestion, onApproval, onSessionError, directory, observations, rounds,
+        updateSettings(next) {
+            const adminsChanged = JSON.stringify(settings.adminUserIds) !== JSON.stringify(next.adminUserIds);
+            const scopeChanged = JSON.stringify(settings.adminWorkspaces) !== JSON.stringify(next.adminWorkspaces);
+            if (adminsChanged || scopeChanged) {
+                // Invalidate operations still awaiting a catalog read or passive ACK;
+                // do not interrupt turns DSH has already accepted or drop the socket.
+                generation++;
+                for (const id of settings.adminUserIds)
+                    if (!next.adminUserIds.includes(id))
+                        selection.clearChat(id);
+            }
+            if (adminsChanged || scopeChanged) {
+                // An old nonce must not survive an approval-policy change. Questions
+                // keep their original deadline; a new wait reads the new timeout.
+                for (const pending of interactions.approvals.values())
+                    pending.finish(null);
+                // Pending administrator pickers belong to the old scope/administrator
+                // list: their cards are retired rather than retried against new powers.
+                adminActions.cancelAll();
+            }
+            settings = next;
+            policy = policyFor();
+        },
+        resetRouting(chat) {
+            routingGenerations.set(chat, (routingGenerations.get(chat) ?? 0) + 1);
+            selection.clearChat(chat);
+            adminActions.clearChat(chat);
+        },
+        notify(chat, text, kind) {
+            if (closed)
+                return;
+            outbox.enqueue({ chat, text, kind });
+        },
+    };
+}
+//# sourceMappingURL=index.js.map

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "WeCom bot addons",
+    "description": "Connect a WeCom (Enterprise WeChat) bot to DSH: QR onboarding that works on any machine, a single streaming status card (dsh-im style), long-reply splitting, /push file queue, inbound image batching and optional /task. Self-hosted fork of dsh-wecom-bot; keep the official dsh-wecom-bot plugin disabled.",
+    "detail": "docs/DETAIL.md"
+  }
+}
