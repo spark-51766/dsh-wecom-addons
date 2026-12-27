@@ -30,7 +30,8 @@
     "docs/DETAIL.md",
     "README.md",
     "LICENSE",
-    "NOTICE"
+    "NOTICE",
+    "LICENSE.dsh-wecom-bot"
   ],
   "homepage": "https://github.com/spark-51766/dsh-wecom-addons#readme",
   "repository": {

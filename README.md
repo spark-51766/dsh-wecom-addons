@@ -16,14 +16,20 @@
 
 ## 安装
 
-1. 在 DSH 的插件市场搜索 **WeCom bot addons**（包名 `dsh-wecom-addons`）安装；也可以手动安装：
+当前版本通过 **GitHub Release / 仓库源码**分发（npm 包尚未发布；社区插件市场收录 PR 仍在审核中）。
+
+1. 获取插件目录（任选一种）：
+   - 从 [Releases](https://github.com/spark-51766/dsh-wecom-addons/releases) 下载 `dsh-wecom-addons-1.0.0.tgz` 解压到固定目录；
+   - `git clone https://github.com/spark-51766/dsh-wecom-addons.git`；
+   - 下载仓库 `main` 分支 zip 并解压。
+2. 在插件目录安装依赖（需要 Node.js ≥ 22）：
    ```powershell
-   # 在 DSH 插件管理里 Add plugin → 本地目录（选本仓库目录），
-   # 或 npm 安装：npm i dsh-wecom-addons
+   npm install --omit=dev
    ```
-2. **禁用官方 `dsh-wecom-bot` 插件**（同一 botId 只能有一个连接持有者）。
-3. 重启对应的 DSH profile（desktop / web）。
-4. 打开 **设置 → 企业微信 bot**，点 **「扫码接入企业微信」**，用企业微信 App「扫一扫」并在手机上确认。绑定成功后插件会自动重载并上线。
+3. 在 DSH 插件管理里 **Add plugin → 本地目录**，选中该插件目录。
+4. **禁用官方 `dsh-wecom-bot` 插件**（同一 botId 只能有一个连接持有者）。
+5. 重启对应的 DSH profile（desktop / web）。
+6. 打开 **设置 → 企业微信 bot**，点 **「扫码接入企业微信」**，用企业微信 App「扫一扫」并在手机上确认。绑定成功后插件会自动重载并上线。
 
 ## 与官方插件的关系
 
