@@ -16,20 +16,19 @@
 
 ## 安装
 
-当前版本通过 **GitHub Release / 仓库源码**分发（npm 包尚未发布；社区插件市场收录 PR 仍在审核中）。
+已发布到 npm：[`dsh-wecom-addons`](https://www.npmjs.com/package/dsh-wecom-addons)（当前 `1.0.1`；npm 的 `0.0.0-stage` 是首次发布时的占位版本，忽略即可）。需要 Node.js ≥ 22 和 DSH。
 
-1. 获取插件目录（任选一种）：
-   - 从 [Releases](https://github.com/spark-51766/dsh-wecom-addons/releases) 下载 `dsh-wecom-addons-1.0.0.tgz` 解压到固定目录；
-   - `git clone https://github.com/spark-51766/dsh-wecom-addons.git`；
-   - 下载仓库 `main` 分支 zip 并解压。
-2. 在插件目录安装依赖（需要 Node.js ≥ 22）：
-   ```powershell
-   npm install --omit=dev
-   ```
-3. 在 DSH 插件管理里 **Add plugin → 本地目录**，选中该插件目录。
-4. **禁用官方 `dsh-wecom-bot` 插件**（同一 botId 只能有一个连接持有者）。
-5. 重启对应的 DSH profile（desktop / web）。
-6. 打开 **设置 → 企业微信 bot**，点 **「扫码接入企业微信」**，用企业微信 App「扫一扫」并在手机上确认。绑定成功后插件会自动重载并上线。
+1. 安装插件（任选一种）：
+   - **npm（推荐）**：
+     ```powershell
+     dsh plugin --profile desktop add dsh-wecom-addons
+     ```
+     （`--profile` 换成你实际使用的 profile 名，如 `web`；也可在 DSH 插件管理里按 npm 包名安装。）
+   - **GitHub Release tgz**：从 [Releases](https://github.com/spark-51766/dsh-wecom-addons/releases) 下载最新 `dsh-wecom-addons-*.tgz`，在 DSH 插件管理里 **Add plugin → tgz/本地目录**。
+   - **本地目录 / 源码**：`git clone https://github.com/spark-51766/dsh-wecom-addons.git`（或下载 `main` zip 解压），在插件目录执行 `npm install --omit=dev`，然后在 DSH 插件管理里选 **Add plugin → 本地目录**。
+2. **禁用官方 `dsh-wecom-bot` 插件**（同一 botId 只能有一个连接持有者）。
+3. 重启对应的 DSH profile（desktop / web）。
+4. 打开 **设置 → 企业微信 bot**，点 **「扫码接入企业微信」**，用企业微信 App「扫一扫」并在手机上确认。绑定成功后插件会自动重载并上线。
 
 ## 与官方插件的关系
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-wecom-addons",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "企业微信 bot 增强插件 for DSH：扫码接入换机即用、隐式状态单卡流式正文、长回复分片、/push 文件队列、图片聚合、/task 任务。",
   "license": "MIT",
