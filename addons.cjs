@@ -33,7 +33,7 @@ const { randomUUID } = require('node:crypto');
  *（/api/wecom-addons/status 的 build 字段）也会回读同一行字符串。
  * 每次改动本文件里的实质逻辑时，务必同步改这里的时间戳。
  */
-const ADDONS_BUILD = '2026-12-27T16-25 orphan-card-finish-ledger';
+const ADDONS_BUILD = '2026-12-27T22-30 portable-paths';
 
 const DSH_DATA_HOME = process.env.DSH_HOME || pathMod.join(os.homedir(), '.dsh');
 const PUSH_QUEUE = (DSH_DATA_HOME + '/wecom-bot/push-queue.jsonl').replace(/\\/g, '/');
@@ -231,6 +231,7 @@ function readStateJson(file, fallback) {
 
 // /push 文件白名单：默认 DSH_HOME/wecom-bot/outbox，可用 WECOM_ADDONS_ALLOWED_DIRS 追加
 // （多个目录用系统路径分隔符分隔：Windows 下 `;`，macOS/Linux 下 `:`）。
+// 另外自动放行当前 DSH 各 Workspace 下的 01_产物/02_脚本/06_数据（见 allowedDirs）。
 const ALLOWED_DIRS = (() => {
   const dirs = [pathMod.join(DSH_DATA_HOME, 'wecom-bot', 'outbox')];
   for (const p of String(process.env.WECOM_ADDONS_ALLOWED_DIRS || '').split(pathMod.delimiter)) {
@@ -239,15 +240,94 @@ const ALLOWED_DIRS = (() => {
   }
   return [...new Set(dirs.map((d) => pathMod.resolve(d)))];
 })();
-// Obsidian 任务库（/task，可选）：默认 ~/Documents/Obsidian Vault，可用 WECOM_ADDONS_OBSIDIAN_VAULT 覆盖。
-const OBSIDIAN_VAULT = process.env.WECOM_ADDONS_OBSIDIAN_VAULT || pathMod.join(os.homedir(), 'Documents', 'Obsidian Vault');
-const TASK_DIR = pathMod.join(OBSIDIAN_VAULT, 'TaskNotes', 'Tasks');
+
+// 可移植路径解析：工作区根不写死本机绝对路径，而是从 DSH 的 Workspace 注册表 /
+// 管理员 Workspace 设置动态解析；/push 白名单、入站目录、计划文件目录都由此派生。
+const ALLOWED_SUBDIRS = ['01_产物', '02_脚本', '06_数据'];
+
+function resolveDshHomePath() {
+  return expandHomePath(process.env.DSH_HOME) || pathMod.join(os.homedir(), '.dsh');
+}
+
+function expandHomePath(p) {
+  const raw = String(p || '').trim();
+  if (!raw) return '';
+  if (raw === '~') return os.homedir();
+  if (raw.startsWith('~/') || raw.startsWith('~\\')) return pathMod.join(os.homedir(), raw.slice(2));
+  return raw;
+}
+
+function workspacePathFromRegistry(registry, w) {
+  if (w && typeof w.path === 'string' && w.path.trim()) return w.path.trim();
+  const envId = w && w.defaultEnvironmentId;
+  if (envId === undefined || envId === null) return '';
+  try {
+    const dir = registry && registry.environments && typeof registry.environments.mainDirectory === 'function'
+      ? registry.environments.mainDirectory(envId) : '';
+    return typeof dir === 'string' ? dir : '';
+  } catch { return ''; }
+}
+
+// 返回当前已知的 Workspace 根目录（管理员 Workspace + 注册表里全部 Workspace）。
+// 兼容旧 DSH（workspace.path）和 DSH 0.4（defaultEnvironmentId + environments.mainDirectory）。
+function workspaceRoots(api, user) {
+  const roots = [];
+  const caseFold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const add = (p) => {
+    const norm = String(p || '').trim().replace(/[/\\]+$/, '');
+    if (!norm) return;
+    if (!roots.some((r) => caseFold(r) === caseFold(norm))) roots.push(norm);
+  };
+  try {
+    const store = api && api.router && api.router.store;
+    if (user && store && typeof store.adminWorkspace === 'function') add(store.adminWorkspace(user));
+  } catch { }
+  try {
+    const ctx = api && api.ctx;
+    const registry = ctx && typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : undefined;
+    if (registry && typeof registry.list === 'function') {
+      for (const w of registry.list() || []) add(workspacePathFromRegistry(registry, w));
+    }
+  } catch { }
+  const extra = process.env.WECOM_EXTRA_WORKSPACES;
+  if (extra) for (const p of String(extra).split(pathMod.delimiter)) add(p);
+  return roots;
+}
+
+function allowedDirs(api, user) {
+  const dirs = [];
+  for (const root of workspaceRoots(api, user)) {
+    for (const sub of ALLOWED_SUBDIRS) dirs.push(pathMod.join(root, sub));
+  }
+  return dirs;
+}
+
+function isPathWithinDir(file, dir) {
+  const rel = pathMod.relative(dir, file);
+  return rel === '' || (!rel.startsWith('..') && !pathMod.isAbsolute(rel));
+}
+
+// Obsidian 任务库（/task，可选）：WECOM_TASK_DIR 优先，其次 WECOM_ADDONS_OBSIDIAN_VAULT，
+// 默认 ~/Documents/Obsidian Vault。
+function taskDirectory() {
+  const override = process.env.WECOM_TASK_DIR && String(process.env.WECOM_TASK_DIR).trim();
+  if (override) return expandHomePath(override);
+  const vault = expandHomePath(process.env.WECOM_ADDONS_OBSIDIAN_VAULT)
+    || pathMod.join(os.homedir(), 'Documents', 'Obsidian Vault');
+  return pathMod.join(vault, 'TaskNotes', 'Tasks');
+}
 
 // ---- 功能开关：由「桌面插件设置页」（index.js 的 apply / loader/volatile-update 钩子）
-//      写入 addons.config.json，这里实时读取（按文件 mtime 缓存，改开关即刻生效，无需重启）。
+//      写入本机 DSH_HOME/wecom-addons/addons.config.json（与 connection.json 同目录），
+//      这里实时读取（按文件路径 + mtime 缓存，改开关即刻生效，无需重启）。
 //      默认值与 index.js 的 DEFAULT_CONFIG 保持一致。addons.cjs 与写文件的 index.js
-//      位于同一物理目录（junction），故路径共享，读到的就是设置页写的值。
-const CONFIG_PATH = pathMod.join(__dirname, 'addons.config.json');
+//      始终位于同一个已安装包内；不写插件目录，重装不会被覆盖，也不依赖工作区路径。
+//      旧版本留在插件目录里的 addons.config.json 仍作为回退读取，便于平滑迁移。
+const LEGACY_CONFIG_PATH = pathMod.join(__dirname, 'addons.config.json');
+const CONFIG_CANDIDATE_PATHS = [
+  pathMod.join(resolveDshHomePath(), 'wecom-addons', 'addons.config.json'),
+  LEGACY_CONFIG_PATH,
+];
 const DEFAULT_CONFIG = {
   menuEnabled: true,            // /menu 可点击命令面板
   menuCommands: [],             // /menu 展示哪些命令（有序 cmd 列表）；[] = 全部命令（见 menuEntriesFrom）
@@ -293,17 +373,20 @@ const DEFAULT_CONFIG = {
 };
 let _cfgCache = null;
 let _cfgMtime = 0;
+let _cfgPath = '';
 function readFeatureConfig() {
-  try {
-    const st = fs.statSync(CONFIG_PATH);
-    if (_cfgCache && _cfgMtime === st.mtimeMs) return _cfgCache;
-    const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-    _cfgMtime = st.mtimeMs;
-    _cfgCache = Object.assign({}, DEFAULT_CONFIG, raw);
-    return _cfgCache;
-  } catch {
-    return DEFAULT_CONFIG;
+  for (const candidate of CONFIG_CANDIDATE_PATHS) {
+    try {
+      const st = fs.statSync(candidate);
+      if (_cfgCache && _cfgPath === candidate && _cfgMtime === st.mtimeMs) return _cfgCache;
+      const raw = JSON.parse(fs.readFileSync(candidate, 'utf8').replace(/^\uFEFF/, ''));
+      _cfgPath = candidate;
+      _cfgMtime = st.mtimeMs;
+      _cfgCache = Object.assign({}, DEFAULT_CONFIG, raw);
+      return _cfgCache;
+    } catch { /* 试下一个候选路径 */ }
   }
+  return DEFAULT_CONFIG;
 }
 const FEATURE = new Proxy({}, {
   get(_t, key) {
@@ -4006,12 +4089,13 @@ async function pushFileToChat(hub, chat, filePath) {
   if (!p) return { ok: false, error: '缺少文件路径' };
   const norm = pathMod.resolve(p);
   const normLower = norm.toLowerCase();
+  // 兼容默认 outbox + 环境变量追加的旧白名单，同时自动放行各 Workspace 的产物目录。
   const allowed = ALLOWED_DIRS.some((d) => {
     const dl = d.toLowerCase().replace(/[\\\/]+$/, '');
     return normLower === dl || normLower.startsWith(dl + pathMod.sep);
-  });
+  }) || allowedDirs(a).some((d) => isPathWithinDir(norm, d));
   if (!allowed)
-    return { ok: false, error: '出于安全仅允许推送白名单目录内的文件（默认 DSH_HOME/wecom-bot/outbox，可用 WECOM_ADDONS_ALLOWED_DIRS 追加）' };
+    return { ok: false, error: '出于安全仅允许推送白名单目录内的文件（工作区 01_产物/02_脚本/06_数据，默认 DSH_HOME/wecom-bot/outbox，可用 WECOM_ADDONS_ALLOWED_DIRS 追加）' };
   if (!fs.existsSync(norm)) return { ok: false, error: '文件不存在：' + norm };
   const buf = fs.readFileSync(norm);
   const filename = pathMod.basename(norm);
@@ -4110,10 +4194,16 @@ async function imagePartsFor(hub, message, round, images) {
 /* ------------------------------------------------------------------ *
  * 4b) 文件入站：落盘 + 交给模型自有工具解析
  * ------------------------------------------------------------------ */
-// 入站文件落盘目录：默认 DSH_HOME/wecom-bot/inbox，可用 WECOM_ADDONS_INBOUND_DIR 覆盖。
+// 入站文件落盘目录：WECOM_ADDONS_INBOUND_DIR 覆盖优先；否则当前 Workspace 的 01_产物/inbox；
+// 没有可用 Workspace 时回退旧目录 DSH_HOME/wecom-bot/inbox。
 const INBOUND_DIR = process.env.WECOM_ADDONS_INBOUND_DIR
-  ? pathMod.resolve(process.env.WECOM_ADDONS_INBOUND_DIR)
-  : pathMod.join(DSH_DATA_HOME, 'wecom-bot', 'inbox');
+  ? pathMod.resolve(expandHomePath(process.env.WECOM_ADDONS_INBOUND_DIR))
+  : '';
+function inboundDir(api) {
+  if (INBOUND_DIR) return INBOUND_DIR;
+  const root = workspaceRoots(api)[0];
+  return root ? pathMod.join(root, '01_产物', 'inbox') : pathMod.join(DSH_DATA_HOME, 'wecom-bot', 'inbox');
+}
 const MAX_INBOUND_BYTES = 100 * 1024 * 1024; // 100MB 上限，防止一次下载撑爆工作区
 
 function formatBytes(n) {
@@ -4132,12 +4222,12 @@ function sanitizeInboundName(name, fallbackExt) {
   return base;
 }
 
-// 下载后的文件落盘到 DSH_HOME/wecom-bot/inbox/<时间戳>_<随机>_<原名>，返回 {path,name}。
+// 下载后的文件落盘到 <工作区>/01_产物/inbox/<时间戳>_<随机>_<原名>（或 env / 回退目录），返回 {path,name}。
 // 该文件位于 DSH 工作区内，模型可用 read / office / read_image 等工具自行打开解析。
-function saveInboundFile(buf, suggestedName) {
+function saveInboundFile(buf, suggestedName, api) {
   try {
     if (!buf || !buf.length || buf.length > MAX_INBOUND_BYTES) return null;
-    const dir = pathMod.resolve(INBOUND_DIR);
+    const dir = pathMod.resolve(inboundDir(api));
     fs.mkdirSync(dir, { recursive: true });
     const ext = pathMod.extname(String(suggestedName || '')) || '';
     const name = sanitizeInboundName(suggestedName, ext);
@@ -4193,6 +4283,7 @@ function armImageBatch(hub, chat) {
  * ------------------------------------------------------------------ */
 async function handleTask(hub, message, round, content) {
   const a = hub.api;
+  const taskDir = taskDirectory();
   const taskText = content.slice(5).trim();
   const LIST_RE = /^(list|ls|列表|清单|看看|查看|所有|全部)[\s,，:：]*(.*)$/i;
   const listMatch = taskText.match(LIST_RE);
@@ -4200,11 +4291,11 @@ async function handleTask(hub, message, round, content) {
     const extra = (listMatch[2] || '').trim();
     let dump = '';
     try {
-      const names = fs.readdirSync(TASK_DIR).filter(n => n.toLowerCase().endsWith('.md'));
+      const names = fs.readdirSync(taskDir).filter(n => n.toLowerCase().endsWith('.md'));
       const parts = [];
       for (const n of names) {
         let raw;
-        try { raw = fs.readFileSync(pathMod.join(TASK_DIR, n), 'utf8'); } catch { continue; }
+        try { raw = fs.readFileSync(pathMod.join(taskDir, n), 'utf8'); } catch { continue; }
         const fmEnd = raw.indexOf('\n---', 3);
         const fm = fmEnd > 0 ? raw.slice(0, fmEnd) : raw.slice(0, 800);
         parts.push(`<<<FILE: ${n}>>>\n${fm}`.replace(/\r\n/g, '\n'));
@@ -4254,8 +4345,8 @@ async function handleTask(hub, message, round, content) {
   }
   const prefixed = [
     '【Obsidian任务写入】请解析下面的自然语言，按 TaskNotes 插件格式写入 Obsidian Vault 的 TaskNotes/Tasks/ 目录。',
-    `Vault 绝对路径：${OBSIDIAN_VAULT}`,
-    '任务目录：' + pathMod.join('TaskNotes', 'Tasks'),
+    `Vault 绝对路径：${pathMod.resolve(taskDir, '..', '..')}`,
+    '任务目录：' + taskDir,
     'frontmatter 字段与取值：',
     '  title：等于文件名（不含 .md），取任务主干',
     '  tags：固定 ["task"]',
@@ -4714,7 +4805,8 @@ function buildAddons(hub) {
         if (!body) return;
         const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
         const safe = String(sessionTitle || 'plan').replace(/[^\w\u4e00-\u9fa5-]/g, '_').slice(0, 40);
-        const dir = ALLOWED_DIRS[0]; // 默认 DSH_HOME/wecom-bot/outbox（/push 白名单目录）
+        const dirs = allowedDirs(hub.api);
+        const dir = dirs.find((d) => pathMod.basename(d) === '01_产物') || dirs[0] || ALLOWED_DIRS[0];
         const file = pathMod.join(dir, `计划_${safe}_${stamp}.md`);
         let pushed = false;
         try {
@@ -5055,7 +5147,7 @@ function buildAddons(hub) {
           api.rounds.complete(round, 'unsupported');
           return true;
         }
-        const saved = saveInboundFile(buf, suggested);
+        const saved = saveInboundFile(buf, suggested, api);
         if (!saved) {
           api.journal.write({ event: 'wecom.file.save', level: 'warn', roundId: round.id, error: 'path unresolved' });
           return false;
@@ -5504,4 +5596,6 @@ module.exports = { createAddons, splitReply, menuEntriesFrom, MENU_COMMANDS,
     if (e) { e.answer = answer || ''; e.thinking = thinking || ''; }
   },
   // 仅供离线自测：用临时文件验证 commands.cjs 按 mtime 热替换/失败回退，不参与运行逻辑。
-  _getAddonCommands: getAddonCommands };
+  _getAddonCommands: getAddonCommands,
+  _paths: { workspaceRoots, allowedDirs, taskDirectory, isPathWithinDir, CONFIG_CANDIDATE_PATHS },
+  _readFeatureConfig: readFeatureConfig };

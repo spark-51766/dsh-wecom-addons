@@ -105,10 +105,14 @@ function onAssistantStream({ agent, frame } = {}) {
 }
 
 // ===== 设置页可配置开关（DSH Config schema，与官方插件一致）=====
-// 开关经 Config schema 投影到「桌面插件设置页」；apply 把生效值写入 addons.config.json，
-// 由 addons.cjs 实时读取（见 addons.cjs 的 FEATURE 代理）。volatile 字段改动即时生效；
+// 开关经 Config schema 投影到「桌面插件设置页」；apply 把生效值写入本机
+// DSH_HOME/wecom-addons/addons.config.json（与 connection.json 同目录），由 addons.cjs
+// 实时读取（见 addons.cjs 的 FEATURE 代理）。volatile 字段改动即时生效；
 // botId / secretEnv / hookLayerEnabled / companionEnabled 改动会重载插件。
-const CONFIG_PATH = path.join(HERE, 'addons.config.json');
+// 不写进插件目录：重装/升级不会被覆盖，也不依赖工作区路径。旧版留在插件目录里的
+// addons.config.json 仍会作为回退读取，便于平滑迁移。
+const CONFIG_PATH = path.join(resolveDshHome(process.env), 'wecom-addons', 'addons.config.json');
+const LEGACY_CONFIG_PATH = path.join(HERE, 'addons.config.json');
 
 const SWITCH_DESC = {
   botId: '企业微信智能机器人的 Bot ID（必填）。改动会重建连接。',
@@ -287,9 +291,12 @@ const CONNECTION_KEYS = new Set(['botId', 'secretEnv']);
 // 悄悄写 UTF-8 BOM，而 JSON.parse 遇到 BOM 直接抛错 —— 一旦被吞成 {}，
 // 合并写入就会把整份配置清空。
 function readAddonsConfig() {
-  try {
-    return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8').replace(/^\uFEFF/, ''));
-  } catch { return {}; }
+  for (const candidate of [CONFIG_PATH, LEGACY_CONFIG_PATH]) {
+    try {
+      return JSON.parse(fs.readFileSync(candidate, 'utf8').replace(/^\uFEFF/, ''));
+    } catch { /* 试下一个候选路径 */ }
+  }
+  return {};
 }
 
 function writeAddonsConfig(config, onlyKeys) {
@@ -297,10 +304,11 @@ function writeAddonsConfig(config, onlyKeys) {
     const picked = {};
     for (const [k, val] of Object.entries(config)) if (!CONNECTION_KEYS.has(k)) picked[k] = val;
     let features = picked;
-    if (Array.isArray(onlyKeys)) {
+  if (Array.isArray(onlyKeys)) {
       features = readAddonsConfig();
       for (const k of onlyKeys) if (!CONNECTION_KEYS.has(k) && k in picked) features[k] = picked[k];
     }
+    fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(features, null, 2));
   }
   catch (e) { console.warn('[wecom-addons] 写 addons.config.json 失败：' + (e && e.message || e)); }
