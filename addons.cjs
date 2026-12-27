@@ -33,12 +33,114 @@ const { randomUUID } = require('node:crypto');
  *（/api/wecom-addons/status 的 build 字段）也会回读同一行字符串。
  * 每次改动本文件里的实质逻辑时，务必同步改这里的时间戳。
  */
-const ADDONS_BUILD = '2026-12-27T15-05 whole-implicit-status-im-style';
+const ADDONS_BUILD = '2026-12-27T16-25 orphan-card-finish-ledger';
 
 const DSH_DATA_HOME = process.env.DSH_HOME || pathMod.join(os.homedir(), '.dsh');
 const PUSH_QUEUE = (DSH_DATA_HOME + '/wecom-bot/push-queue.jsonl').replace(/\\/g, '/');
 // 管理/推送默认会话：可用环境变量 WECOM_ADDONS_ADMIN_CHAT 指定（不指定时取已配置的管理员）。
 const PUSH_ADMIN_CHAT = String(process.env.WECOM_ADDONS_ADMIN_CHAT || '').trim();
+
+/* ------------------------------------------------------------------ *
+ * [孤儿卡片修复 C] 未收口进度卡的持久化台账
+ *
+ * 背景：进度卡是「流式卡片」，必须由同一进程里记住的 streamId + 入站帧 req_id
+ * 发一帧 finish:true 才会真正结束；supervisor.stop() 只是停本地定时器，卡片会
+ * 一直停在「<think>正在使用…」或「（续）继续执行中…」。覆盖旧卡只 stop 不收口、
+ * HMR/重启导致内存里的 supervisor 丢失，都会留下孤儿卡。
+ *
+ * 办法：每开一张卡 / 每换一页 / 每次正文刷新，都把 {streamId, reqId, startedAt,
+ * body} 落到 DSH_HOME/wecom-bot/live-cards.json；正常收口或主动收口成功就删记录。
+ * 新进程首次认证（notifyBoot）时读台账：开卡未满 10 分钟（企微流式有效期）的，
+ * 用保存的 req_id 补发 finish:true 把卡收掉；过期的只清记录并记日志。
+ * ------------------------------------------------------------------ */
+const LIVE_CARDS_FILE = (process.env.DSH_HOME || pathMod.join(os.homedir(), '.dsh')) + '/wecom-bot/live-cards.json';
+function writeLiveCardsLedger(ledger) {
+  try {
+    fs.mkdirSync(pathMod.dirname(LIVE_CARDS_FILE), { recursive: true });
+    const tmp = `${LIVE_CARDS_FILE}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(ledger), 'utf8');
+    fs.renameSync(tmp, LIVE_CARDS_FILE);
+  } catch (e) {
+    try { if (globalThis.__wecomJournalWarn) globalThis.__wecomJournalWarn('live-cards', e && e.message || e); } catch { }
+  }
+}
+function liveCardsUpdate(mutator) {
+  const ledger = readStateJson(LIVE_CARDS_FILE, () => ({ version: 1, cards: {} }));
+  if (!ledger.cards || typeof ledger.cards !== 'object' || Array.isArray(ledger.cards)) ledger.cards = {};
+  let touched = false;
+  try { touched = mutator(ledger.cards) !== false; } catch { touched = false; }
+  if (touched) writeLiveCardsLedger(ledger);
+}
+function liveCardOpen(streamId, info) {
+  if (!streamId) return;
+  liveCardsUpdate((cards) => {
+    cards[streamId] = {
+      streamId,
+      reqId: String((info && info.reqId) || ''),
+      chat: String((info && info.chat) || ''),
+      sid: String((info && info.sid) || ''),
+      mode: info && info.mode === 'whole' ? 'whole' : 'plain',
+      startedAt: Number(info && info.startedAt) || Date.now(),
+      updatedAt: Date.now(),
+      body: String((info && info.body) || ''),
+    };
+    return true;
+  });
+}
+function liveCardBody(streamId, body) {
+  if (!streamId) return;
+  liveCardsUpdate((cards) => {
+    const rec = cards[streamId];
+    if (!rec) return false;
+    const text = String(body == null ? '' : body);
+    if (rec.body === text) return false;
+    rec.body = text;
+    rec.updatedAt = Date.now();
+    return true;
+  });
+}
+function liveCardClose(streamId) {
+  if (!streamId) return;
+  liveCardsUpdate((cards) => {
+    if (!(streamId in cards)) return false;
+    delete cards[streamId];
+    return true;
+  });
+}
+/** 新进程首次认证后，把上一进程（HMR 重载 / 崩溃重启）遗留的未收口进度卡补发 finish。 */
+async function recoverOrphanLiveCards(api) {
+  let ledger;
+  try { ledger = readStateJson(LIVE_CARDS_FILE, () => ({ version: 1, cards: {} })); } catch { return; }
+  const cards = ledger && ledger.cards && typeof ledger.cards === 'object' ? ledger.cards : {};
+  const ids = Object.keys(cards);
+  if (!ids.length) return;
+  const client = api && api.client;
+  const journal = api && api.journal;
+  for (const id of ids) {
+    const rec = cards[id] || {};
+    const reqId = String(rec.reqId || '');
+    const age = Date.now() - (Number(rec.startedAt) || 0);
+    let outcome = 'expired';
+    if (reqId && age >= 0 && age < 9.5 * 60 * 1000 && client && typeof client.replyStream === 'function') {
+      const note = 'DSH 服务已重启，本进度卡已关闭；最终结果稍后单独发送。';
+      const body = String(rec.body || '').slice(0, 19000);
+      const content = rec.mode === 'whole'
+        ? (body ? `${body}\n\n—— ${note}` : note)
+        : `▣ ${note}`;
+      try {
+        await client.replyStream({ headers: { req_id: reqId } }, id, content, true);
+        outcome = 'finished';
+      } catch (e) {
+        outcome = 'failed';
+        try { journal && journal.write({ event: 'wecom.live_stream.recover', level: 'warn', streamId: id, outcome, error: String(e && e.message || e) }); } catch { }
+      }
+    }
+    delete cards[id];
+    try { journal && journal.write({ event: 'wecom.live_stream.recover', streamId: id, reqId: reqId || undefined, ageMs: age, outcome }); } catch { }
+  }
+  ledger.cards = cards;
+  writeLiveCardsLedger(ledger);
+}
 
 /**
  * 宿主注入的 isClosed 是 `() => closed`（bridge/index.js 的闭包变量），
@@ -3197,7 +3299,7 @@ function mirrorPageText(text, pageNo, maxBytes = STREAM_PAGE_MAX_BYTES) {
 
 function createStreamSupervisor({ client, frame, chatId, generateStreamId, previewText = () => '', logger = console,
   rotateAfterMs = STREAM_ROTATE_AFTER_MS, silentProbeMs = STREAM_SILENT_PROBE_MS, tickMs = STREAM_TICK_MS,
-  wholeMode = false, wholeStatus = () => '' }) {
+  wholeMode = false, wholeStatus = () => '', sessionId = '' }) {
   if (!client || typeof client.replyStream !== 'function') throw new TypeError('createStreamSupervisor requires a client with replyStream');
   if (typeof generateStreamId !== 'function') throw new TypeError('createStreamSupervisor requires a generateStreamId function');
   let currentStreamId = null;
@@ -3227,6 +3329,11 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
   };
 
   const reply = (streamId, text, finish) => client.replyStream(frame, streamId, text, finish);
+  // [孤儿卡片修复 C] 台账：frame.headers.req_id 是重启后补发 finish 帧的唯一凭据。
+  const ledgerReqId = String((frame && frame.headers && frame.headers.req_id) || '');
+  const ledgerOpen = (streamId, body) => {
+    try { liveCardOpen(streamId, { reqId: ledgerReqId, chat: chatId, sid: sessionId, mode: wholeMode ? 'whole' : 'plain', startedAt: cardStartedAt, body }); } catch { }
+  };
 
   // ---- 隐式状态 + 正文（whole，dsh-im 的 streamContent 风格）----
   // 单卡原地流式：非终态 = `<think>状态句…</think>\n正文`（正文还没出时只留 <think>状态）；
@@ -3264,9 +3371,11 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
     if (wholeState.lastText && !text.startsWith(wholeState.lastText)) {
       const prevChars = [...wholeState.lastText];
       const remaining = prevChars.slice(wholeState.committed).join('');
-      if (remaining && alive && currentStreamId) {
-        await reply(currentStreamId, wholeCompose(remaining, 'done'), true).catch(() => undefined);
+      const closingId = currentStreamId;
+      if (remaining && alive && closingId) {
+        await reply(closingId, wholeCompose(remaining, 'done'), true).catch(() => undefined);
       }
+      if (closingId) liveCardClose(closingId);
       if (!stopped) {
         const nextId = generateStreamId();
         const placeholder = wholeCompose('继续执行中…', 'live');
@@ -3278,6 +3387,7 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
           lastFrameAt = Date.now();
           rejects = 0;
           alive = true;
+          ledgerOpen(nextId, '');
         } catch (error) {
           alive = false;
           logger.warn?.('[wecom-addons] 全镜像换卡失败，后续改用主动消息兜底:', normalize(error).message);
@@ -3298,7 +3408,7 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
         if (!remainingChars.length && !final) {
           const content = wholeCompose('', 'live');
           if (!content || content === wholeState.lastSent) break;
-          if (await sendCore(content)) wholeState.lastSent = content;
+          if (await sendCore(content)) { wholeState.lastSent = content; liveCardBody(currentStreamId, ''); }
           break;
         }
         const body = remainingChars.join('') || (final ? '✅ 已完成 · 完整回复见下' : '（已全部镜像）');
@@ -3307,8 +3417,12 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
           if (!alive || !currentStreamId) throw new Error('wecom stream unavailable');
           await reply(currentStreamId, content, true);
           wholeState.lastSent = content;
+          liveCardClose(currentStreamId);
         } else if (content !== wholeState.lastSent) {
-          if (await sendCore(content)) wholeState.lastSent = content;
+          if (await sendCore(content)) {
+            wholeState.lastSent = content;
+            liveCardBody(currentStreamId, remainingChars.length ? remainingChars.join('') : '');
+          }
         }
         break;
       }
@@ -3316,12 +3430,14 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
       // 已收口的页只留正文（去掉 <think> 状态行，不带到收口页）。
       const chunk = remainingChars.slice(0, fit).join('');
       if (alive && currentStreamId) {
-        try { await reply(currentStreamId, wholeCompose(chunk, 'done'), true); }
+        const closingId = currentStreamId;
+        try { await reply(closingId, wholeCompose(chunk, 'done'), true); }
         catch (error) {
           const normalized = normalize(error);
           logger.warn?.(`[wecom-addons] 全镜像分页收口失败: ${normalized.message}`);
           alive = false;
         }
+        liveCardClose(closingId);
       }
       wholeState.committed += fit;
       if (!stopped) {
@@ -3335,6 +3451,7 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
           lastFrameAt = Date.now();
           rejects = 0;
           alive = true;
+          ledgerOpen(nextId, '');
         } catch (error) {
           alive = false;
           logger.warn?.('[wecom-addons] 全镜像续页开卡失败，后续改用主动消息兜底:', normalize(error).message);
@@ -3355,8 +3472,10 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
     const remaining = chars.slice(wholeState.committed).join('');
     const closedSegment = segmentNo;
     segmentNo += 1;
-    if (currentStreamId) {
-      await reply(currentStreamId, wholeCompose(remaining || '（继续执行中）', 'done'), true).catch(() => undefined);
+    const closingId = currentStreamId;
+    if (closingId) {
+      await reply(closingId, wholeCompose(remaining || '（继续执行中）', 'done'), true).catch(() => undefined);
+      liveCardClose(closingId);
     }
     wholeState.committed = chars.length;
     if (stopped) {
@@ -3374,6 +3493,7 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
       lastFrameAt = Date.now();
       rejects = 0;
       alive = true;
+      ledgerOpen(nextId, '');
       logger.warn?.(`[wecom-addons] 全镜像卡片轮换到第 ${segmentNo} 段 (chat=${chatId})`);
     } catch (error) {
       alive = false;
@@ -3386,8 +3506,10 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
   const rotateCore = async (headText) => {
     const closedSegment = segmentNo;
     segmentNo += 1;
-    if (currentStreamId) {
-      await reply(currentStreamId, `▣ 第 ${closedSegment} 段 · 任务仍在进行，继续见下一条 ↓`, true).catch(() => undefined);
+    const closingId = currentStreamId;
+    if (closingId) {
+      await reply(closingId, `▣ 第 ${closedSegment} 段 · 任务仍在进行，继续见下一条 ↓`, true).catch(() => undefined);
+      liveCardClose(closingId);
     }
     if (stopped) {
       alive = false;
@@ -3402,6 +3524,7 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
       lastFrameAt = Date.now();
       rejects = 0;
       alive = true;
+      ledgerOpen(nextId, headText || '继续执行中…');
       logger.warn?.(`[wecom-addons] 流式卡片轮换到第 ${segmentNo} 段 (chat=${chatId})`);
     } catch (error) {
       alive = false; // 无活卡，final 需走 notify 兜底
@@ -3436,9 +3559,12 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
     // 用最后一张卡的收口消息收尾，然后彻底停止；绝不新建下一段。
     if (Date.now() - lastExternalProgressAt >= STREAM_ORPHAN_WATCHDOG_MS) {
       stopped = true;
+      delivering = true;
       if (timer) clearInterval(timer);
-      if (currentStreamId) {
-        enqueue(() => reply(currentStreamId, '（任务已结束，进度卡停止刷新）', true).catch(() => undefined));
+      const closingId = currentStreamId;
+      if (closingId) {
+        const content = wholeMode ? (wholeCurrentRemaining() || '（任务已结束，进度卡停止刷新）') : '（任务已结束，进度卡停止刷新）';
+        enqueue(() => reply(closingId, content, true).catch(() => undefined).finally(() => liveCardClose(closingId)));
       }
       logger.warn?.('[wecom-addons] 进度卡孤儿看门狗触发：连续10分钟无外部进度，已自毁停止轮换');
       return undefined;
@@ -3459,8 +3585,9 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
     timer.unref && timer.unref();
   }
 
+  let abandoned = false;
   return {
-    start(streamId) { currentStreamId = streamId; },
+    start(streamId) { currentStreamId = streamId; ledgerOpen(streamId, ''); },
     currentId: () => currentStreamId,
     isAlive: () => alive,
     progress(preview) {
@@ -3486,10 +3613,39 @@ function createStreamSupervisor({ client, frame, chatId, generateStreamId, previ
       }
       return enqueue(async () => {
         if (!alive || !currentStreamId) throw new Error('wecom stream unavailable');
-        return reply(currentStreamId, text, true);
+        const r = await reply(currentStreamId, text, true);
+        liveCardClose(currentStreamId);
+        return r;
       });
     },
     stop() { stopped = true; if (timer) clearInterval(timer); },
+    /** 主动收口（覆盖旧卡 / 刷新异常 / dispose 时）：停刷并对当前卡发 finish:true，
+     *  保留当前页正文并附一句说明，避免卡片永远停在「正在使用…」。幂等、失败只告警。 */
+    abandon(note) {
+      if (abandoned) return Promise.resolve();
+      abandoned = true;
+      stopped = true;
+      delivering = true;
+      if (timer) clearInterval(timer);
+      return enqueue(async () => {
+        const id = currentStreamId;
+        if (!id) return;
+        const tail = String(note || '进度卡已停止刷新').replace(/<\/?think>/gi, '');
+        let content;
+        if (wholeMode) {
+          const chars = [...wholeCurrentRemaining()];
+          const maxBody = Math.max(200, STREAM_PAGE_MAX_BYTES - Buffer.byteLength(tail, 'utf8') - 32);
+          const n = takePrefixByBytes(chars, maxBody);
+          const kept = n >= chars.length ? chars.join('') : `${chars.slice(0, n).join('')}…`;
+          content = kept ? `${kept}\n\n—— ${tail}` : tail;
+        } else {
+          content = `▣ ${tail}`;
+        }
+        try { await reply(id, content, true); }
+        catch (e) { logger.warn?.('[wecom-addons] 进度卡主动收口失败: ' + normalize(e).message); }
+        finally { liveCardClose(id); }
+      });
+    },
     isDelivering: () => delivering,
     wholeRemaining: () => wholeCurrentRemaining(),
   };
@@ -3547,8 +3703,8 @@ async function refreshStream(hub, sid) {
       a.journal.write({ event: 'wecom.live_stream', sid, steps: st.steps, tool: st.tool, tools: Array.isArray(st.tools) ? st.tools.length : 0, frame: cadence.frame, done: false });
     }
   } catch (e) {
-    // 无活卡 / finish 被拒：停监管器并退回「一条汇总」notify，而非每步刷屏。
-    try { s.supervisor.stop(); } catch { }
+    // 无活卡 / finish 被拒：主动收口（能收就收，收不了只告警）并退回「一条汇总」notify。
+    try { await s.supervisor.abandon('上一次刷新失败，进度卡已停止；完整回复见下方。'); } catch { }
     hub.liveStream = null;
     const t = hub.liveTimers.get(sid);
     if (t) clearInterval(t);
@@ -3583,14 +3739,15 @@ async function openQueuedProgressCard(hub, sid) {
   if (!frame || !a || isClosedSafe(a)) return;
   const streamId = `stream_${randomUUID()}`;
   try {
+    // [孤儿卡片修复] hub.liveStream 是单槽位：开新卡前先把上一张活卡收口（finish:true），
+    // 不能只 stop()，否则旧卡永远停在上一条进度。
+    const prevLive = hub.liveStream;
+    if (prevLive && prevLive.supervisor) {
+      try { await prevLive.supervisor.abandon('新的消息开始执行，本进度卡停止刷新，见下方新卡片。'); } catch { }
+      try { a.journal.write({ event: 'wecom.live_stream.supervisor', sid, message: '开新排队卡前收口旧 supervisor' }); } catch { }
+    }
     const wholeMode0 = FEATURE.mirrorMode === 'whole';
     await a.client.replyStream(frame, streamId, wholeMode0 ? '<think>正在思考中…' : '思考中…', false);
-    // 同会话已有旧进度卡（上一张未收口）时先停掉它的 supervisor，防孤儿 timer 继续刷。
-    const prevLive = hub.liveStream;
-    if (prevLive && prevLive.sid === sid && prevLive.supervisor) {
-      try { prevLive.supervisor.stop(); } catch { }
-      try { a.journal.write({ event: 'wecom.live_stream.supervisor', sid, message: '开新排队卡前停掉旧 supervisor' }); } catch { }
-    }
     const streamLogger = {
       warn: (...xs) => { try { a.journal.write({ event: 'wecom.live_stream.supervisor', level: 'warn', message: xs.map(x => String(x && x.message || x)).join(' ') }); } catch { } },
     };
@@ -3610,6 +3767,7 @@ async function openQueuedProgressCard(hub, sid) {
         const st = hub.liveState.get(sid);
         return wholeMode && st ? implicitStatusLine(st) : '';
       },
+      sessionId: sid,
       logger: streamLogger,
     });
     supervisor.start(streamId);
@@ -4509,7 +4667,14 @@ function buildAddons(hub) {
       if (hub.pushQueueTimer) { try { clearInterval(hub.pushQueueTimer); } catch { } hub.pushQueueTimer = null; }
       for (const b of hub.imageBatches.values()) { if (b && b.timer) { try { clearTimeout(b.timer); } catch { } } }
       hub.imageBatches.clear();
-      try { hub.liveStream && hub.liveStream.supervisor && hub.liveStream.supervisor.stop(); } catch { }
+      // [孤儿卡片修复] 停用前先对活卡发 finish:true（保留当前正文），能收就收；
+      // 若此时 WS 已断/进程直接被杀，则靠 live-cards.json 台账在下次认证时补收口。
+      try {
+        const _live = hub.liveStream;
+        if (_live && _live.supervisor) {
+          void _live.supervisor.abandon('DSH 服务正在重启，本进度卡已关闭；最终结果稍后单独发送。').catch(() => undefined);
+        }
+      } catch { }
       hub.liveStream = null;
       hub.liveState.clear();
       hub.queueFrames.clear();
@@ -4602,11 +4767,13 @@ function buildAddons(hub) {
      *  只在「本次进程首次认证」时推一次，断线重连不重复；多实例不互相刷屏靠
      *  同一个 botId 本来就只能有一条连接来保证。 */
     notifyBoot() {
-      if (!FEATURE.bootNotifyEnabled) return;
       const api = a();
       if (!api || isClosedSafe(api)) return;
       if (hub.bootNotified) return;
       hub.bootNotified = true;
+      // [孤儿卡片修复] 上一个进程（HMR 重载 / 崩溃重启）遗留的流式卡，趁 10 分钟有效期内补收口。
+      void recoverOrphanLiveCards(api).catch(() => undefined);
+      if (!FEATURE.bootNotifyEnabled) return;
       let admins = [];
       try { admins = readAdminIds(); } catch { admins = []; }
       if (!admins.length) admins = [PUSH_ADMIN_CHAT];
@@ -4690,6 +4857,13 @@ function buildAddons(hub) {
           try { await base(message, round, receipt); } catch { }
           return;
         }
+        // [孤儿卡片修复] hub.liveStream 是单槽位：开新卡前先把上一张活卡收口（finish:true），
+        // 保留旧卡当前正文并注明「新消息见下方」，不再把旧卡丢在原地当孤儿。
+        const _prevLive = hub.liveStream;
+        if (_prevLive && _prevLive.supervisor) {
+          try { await _prevLive.supervisor.abandon('新的消息开始处理，本进度卡停止刷新，见下方新卡片。'); } catch { }
+          try { api.journal.write({ event: 'wecom.live_stream.supervisor', level: 'warn', message: '[wecom-addons] 开新卡前收口旧 supervisor（防孤儿） sid=' + _prevLive.sid }); } catch { }
+        }
         const streamId = `stream_${randomUUID()}`;
         // whole（dsh-im 风格）：起始卡就是 `<think>正在思考中…`（不闭合，与 dsh-im 首帧一致），
         // 之后工具开跑改「正在使用X…」、出正文后变 `<think>状态</think>\n正文`、完成只留正文。
@@ -4719,16 +4893,10 @@ function buildAddons(hub) {
               const st = hub.liveState.get(pending.sid);
               return wholeMode && st ? implicitStatusLine(st) : '';
             },
+            sessionId: pending.sid,
             logger: streamLogger,
           });
           supervisor.start(streamId);
-          // [孤儿修复 A] hub.liveStream 是单槽位：覆盖前必须停掉上一只 supervisor 的定时器，
-          // 否则旧卡片的轮换/静默探测定时器继续在后台跑，任务结束后变孤儿每 8.5 分钟刷一段。
-          const _prevLive = hub.liveStream;
-          if (_prevLive && _prevLive.supervisor && _prevLive.supervisor !== supervisor) {
-            try { _prevLive.supervisor.stop(); } catch { }
-            api.journal.write({ event: 'wecom.live_stream.supervisor', level: 'warn', message: '[wecom-addons] 覆盖前停掉旧 supervisor（防孤儿） sid=' + _prevLive.sid });
-          }
           hub.liveStream = { sid: pending.sid, streamId, frame: message.frame, queued: Boolean(pending.queued), supervisor, tag: '' };
           api.journal.write({ event: 'wecom.live_stream.open', sid: pending.sid, streamId, queued: Boolean(pending.queued) });
           // 会话标签：异步取目标会话标题（/say 跨会话、多订阅时可分辨），热开关控制。
@@ -5327,6 +5495,8 @@ module.exports = { createAddons, splitReply, menuEntriesFrom, MENU_COMMANDS,
   ADDONS_BUILD,
   // 仅供离线自测：镜像模式渲染 + 注入实时正文缓冲（不参与运行逻辑）。
   streamText, MIRROR_MODES,
+  // 仅供离线自测：进度卡 supervisor（孤儿收口）与重启恢复台账（不参与运行逻辑）。
+  createStreamSupervisor, recoverOrphanLiveCards, LIVE_CARDS_FILE,
   // 仅供离线自测：取回某 ctx 的 hub（INSTALLED WeakMap 内部状态），验证排队卡收口逻辑。
   _getHub: (ctx) => INSTALLED.get(ctx),
   _setLiveText: (sid, answer, thinking) => {

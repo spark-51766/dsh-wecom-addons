@@ -77,7 +77,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node tools/test-qr-flow.mjs && node tools/test-dsh04-compat.mjs && node smoke.cjs",
+    "test": "node tools/test-orphan-card.cjs && node tools/test-qr-flow.mjs && node tools/test-dsh04-compat.mjs && node smoke.cjs",
     "check": "node --check index.js && node --check client.js && node --check qr-auth.js && node --check qr-onboarding.js && node --check addons.cjs && node --check commands.cjs"
   },
   "dependencies": {
