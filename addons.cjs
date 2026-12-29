@@ -33,7 +33,7 @@ const { randomUUID } = require('node:crypto');
  *（/api/wecom-addons/status 的 build 字段）也会回读同一行字符串。
  * 每次改动本文件里的实质逻辑时，务必同步改这里的时间戳。
  */
-const ADDONS_BUILD = '2026-12-27T22-30 portable-paths';
+const ADDONS_BUILD = '2026-12-29T21-14 dsh04-workspace-register';
 
 const DSH_DATA_HOME = process.env.DSH_HOME || pathMod.join(os.homedir(), '.dsh');
 const PUSH_QUEUE = (DSH_DATA_HOME + '/wecom-bot/push-queue.jsonl').replace(/\\/g, '/');
@@ -5250,15 +5250,30 @@ function buildAddons(hub) {
             const registry = ctx.get ? ctx.get('workspaceRegistry') : undefined;
             let createOpts = {};
             if (wsPath) {
-              const norm = String(wsPath).trim().replace(/[/\\]+$/, '');
+              // DSH 0.4 起 workspace 实体不再带 path，路径在 environments.mainDirectory(defaultEnvironmentId)。
+              // 只传 cwd 建的会话不会 attachSession 到 Workspace：catalog 里找不到 → permitted=false →
+              // selection 被清空 → 消息回落旧 binding（历史坑：/new 出来的会话第一次发消息就变回旧会话）。
+              // 所以必须解析出 workspaceId 再 create。
+              const norm = (v) => String(v == null ? '' : v).trim().replace(/[/\\]+$/, '').replace(/\//g, '\\').toLowerCase();
+              const target = norm(wsPath);
               let wid = '';
               try {
                 const list = registry && typeof registry.list === 'function' ? registry.list() : [];
+                const env = registry && registry.environments;
                 for (const w of list || []) {
-                  if (String(w.path || '').trim().replace(/[/\\]+$/, '') === norm) { wid = String(w.id || ''); break; }
+                  let p = w && typeof w.path === 'string' ? w.path : '';
+                  if (!p && env && typeof env.mainDirectory === 'function' && w && w.defaultEnvironmentId != null) {
+                    try { p = env.mainDirectory(w.defaultEnvironmentId) || ''; } catch { }
+                  }
+                  if (norm(p) === target) { wid = String(w.id || ''); break; }
+                }
+                if (!wid && registry && typeof registry.create === 'function') {
+                  const made = await registry.create(String(wsPath));
+                  wid = String(made && made.id ? made.id : (made || ''));
                 }
               } catch { }
-              createOpts = wid ? { workspaceId: wid } : { cwd: String(wsPath) };
+              if (wid) createOpts = { workspaceId: wid };
+              else throw new Error('无法在 DSH 中登记 Workspace「' + String(wsPath) + '」，已取消新建，避免产生游离会话。');
             }
             const created = await sc.create(createOpts);
             // DSH 新版 sessionController.create 返回 {sessionId, agentPreset} 对象；旧版返回字符串 id。
